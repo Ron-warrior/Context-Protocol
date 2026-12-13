@@ -142,6 +142,7 @@ jobs:
           # port; none of them were in TEXT_EXT before 3.1.0.
           room="$(mktemp -d)"
           printf '<title>app entry point</title>\n<script src="game.js"></script>\n' > "$room/index.html"
+          printf 'function startGame() { return 1; }\n' > "$room/game.js"
           printf 'body { margin: 0 }\n' > "$room/app.css"
           printf '<manifest package="com.example.game"/>\n' > "$room/AndroidManifest.xml"
           printf 'plugins { id "java" }\n' > "$room/build.gradle"
@@ -156,6 +157,17 @@ jobs:
           python3 ctx.py query "$room" "app entry point start" | tee decl-query.txt
           grep -q "index.html" decl-query.txt || {
             echo "the HTML entry point must reach the context"; exit 1
+          }
+          # 3.2.0: visible is not navigable. The related phase must follow the
+          # HTML reference to the JS it loads, and the map phase must have an
+          # outline to emit for a declarative file.
+          python3 ctx.py query "$room" "app entry point start" --phases related | tee decl-related.txt
+          grep -q "game.js" decl-related.txt || {
+            echo "the related phase must resolve src= to the JS it loads"; exit 1
+          }
+          python3 ctx.py query "$room" "app entry point start" --phases map | tee decl-outline.txt
+          grep -q "index.html" decl-outline.txt || {
+            echo "the map phase must emit an HTML outline"; exit 1
           }
       - name: Bench this repository (intelligence vs lean)
         run: |

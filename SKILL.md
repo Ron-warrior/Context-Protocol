@@ -93,7 +93,10 @@ Cost is measured on the text actually emitted, labels and header included, so th
 subset of the phases, which is how a change is attributed to one of them. It never
 reads a file it has no reason to read, and `.gitignore` plus `.ctxrc` (`budget=`,
 `expand=off`) are honoured. HTML, CSS, XML and Gradle files are in the corpus:
-the entry point and build rules often live there, not in the source files.
+the entry point and build rules often live there, not in the source files. They
+carry outlines (tags with ids and classes, selectors, elements, block headers)
+and references by path (`src="game.js"`, `url(...)`, `@import`), so the map and
+related phases reach them rather than only ranking them.
 
 ## Mode 3 — measure before you trust
 

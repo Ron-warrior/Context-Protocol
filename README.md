@@ -4,7 +4,7 @@ How an agent should spend tokens inside a codebase: rank the files for the
 question, read the block that answers it, and measure whether the answer arrived.
 Evidence in FINDINGS.md, the trace in TRACE.md, the numbers in SCOREBOARD.md.
 
-Version: 3.1.0 — intelligence first, then tokens, then speed
+Version: 3.2.0 — intelligence first, then tokens, then speed
 
 ---
 
@@ -66,7 +66,7 @@ the frame, the acceptance check and a `.ctxrc` first — `ctx plan` needs no fil
 - **Never whole-file when a window will do** — widen only after a narrow read missed.
 - **Never trust a symbol you have not seen defined** — find it, do not assume.
 - **Never change a signature without grepping its callers.** All of them.
-- **Rank declarative files.** HTML, CSS, XML and Gradle hold entry points and build rules; code alone misses them.
+- **Rank declarative files.** HTML, CSS, XML and Gradle hold entry points and build rules; code alone misses them. Their outlines and references are navigable too — a tag, a selector, a block header.
 - **State what you did not verify.** "Could not run it" is a required sentence.
 - **Every number carries its command.** Quote the command and its output, or say you have not measured it. Recount from the printed list, never from memory.
 - **No generated output** — edit the source that produces it.

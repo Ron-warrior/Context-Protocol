@@ -31,7 +31,11 @@ and the anti-patterns.
 - The corpus includes declarative files — `.html`, `.css`, `.xml`, `.gradle`,
   `.kts` — beside source. In a JS rewrite the entry point is HTML; in an Android
   project the manifest and build rules are XML and Gradle. Code-only retrieval
-  misses the first files a person would open.
+  misses the first files a person would open. Since 3.2.0 they are navigable as
+  well as visible: each has an outline shape of its own (a tag with its id and
+  classes, a CSS selector, an XML element, a Gradle block header) and references
+  resolve by full path before they fall back to stem, so `src="a/core.js"` and
+  `src="b/core.js"` are not silently collapsed into whichever came first.
 
 - **Outline only when you have no ranking.** Rungs 3 then 4 are the order for a
   human who does not yet know what to read. Once a ranking exists, the body of the

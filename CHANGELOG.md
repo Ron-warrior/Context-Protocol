@@ -27,6 +27,12 @@ tool. What that means concretely:
 - **3.1.0 — the declarative half.** HTML, CSS, XML and Gradle files are now part
   of the corpus. A clean-room JS rewrite's entry point, an Android manifest and
   a Gradle build rule were previously invisible to every command.
+- **3.2.0 — declarative files are navigable.** They load (3.1.0) but had no
+  outline and no edges: `outline()` recognised only code declarations, so the
+  map phase skipped them, and `related()` split `game.js` on `.` down to the
+  stem `js`, so an HTML entry point could not reach the JS it loads. Tags,
+  selectors, elements and block headers now outline, and references resolve by
+  full path before stem.
 
 ## 2.x — measurement
 

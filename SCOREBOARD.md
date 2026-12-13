@@ -774,3 +774,17 @@ verbatim.
 
 **Every number above carries its command once the job reports.** A pending cell
 is not a pass; it is an honest place to fill in the CI receipt after the push.
+
+
+
+## 3.2.0 — declarative files navigable, not only visible
+
+| claim | evidence | result |
+| --- | --- | --- |
+| HTML/CSS/XML/Gradle outline | five selftest assertions, one per shape | pending this push |
+| `src="game.js"` resolves from the HTML entry point | selftest assertion on `related()`; CI step on the clean-room corpus | pending this push |
+| a full path beats a shared stem (`a/core.js` vs `b/core.js`) | `stem_index()` keys full paths; `related()` tries path first | pending this push |
+| published numbers unchanged | neither benchmark corpus holds these extensions, so outline/reference changes cannot move them | true by construction, not re-run here |
+
+**Every number above carries its command once the job reports.** Pending is not
+passed; the cells are filled from the CI receipts after the push.

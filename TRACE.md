@@ -1415,3 +1415,40 @@ claim here is narrow: those files are now visible, and the CLI proves it in CI.
 
 **Round-trip.** This trace is written after the edits, and the diff is read back
 before the version is closed. No number in this entry is from an unrun command.
+
+
+
+## Trace: 3.2.0 — visible is not the same as navigable
+
+**Frame, written before searching.** 3.1.0 made declarative files loadable, so
+the next question is whether the retrieval machinery can do anything with one
+once it is in the corpus. Acceptance check: an outline for each of the four
+shapes, a `related()` resolution from an HTML entry point to the JS it loads, a
+full-path reference that beats a shared stem, and every published number
+re-measured or explicitly carried over by construction — never assumed.
+
+**One search, then one read.** Reading `outline()` and `related()` in `ctx.py`:
+`outline()` keeps only lines where `declaration_name()` fires, which is a code
+grammar. An HTML file has no such lines, so its outline is empty and the map
+phase skips it. `related()` splits each import reference on `[.:/\\]` and takes
+the last fragment: for `src="game.js"` that is `js`, which no file is the stem
+of, so the edge dies. Both gaps are the same shape — a file the corpus can see
+that the navigation cannot use — and both are invisible to the published
+benchmarks, because neither corpus contains a declarative file.
+
+**What changed.** `declarative_outline()` gives HTML tags (with id and classes),
+CSS selectors, XML elements and Gradle block headers an outline, and `outline()`
+dispatches on suffix. `related()` now has a second vocabulary for declarative
+files — `src`/`href`, `@import`, `url(...)`, Gradle dependency calls — resolving
+the full path before the stem, via `ref_stem()`. `stem_index()` now also keys
+full paths, so `src="a/core.js"` wins over a `b/core.js` that merely shares the
+stem. Five selftest assertions pin each shape and the entry-point edge; a CI
+step asserts the related phase end to end through the CLI.
+
+**What it does not measure.** Whether any of this improves recall on a JS or
+Android corpus. Neither published corpus contains these files, so the numbers
+are unchanged by construction, and that is stated rather than dressed up. The
+claim here is narrow and checkable: the four files load, outline, and connect.
+
+**Round-trip.** The diff is read back before close, and the CI receipts for the
+pending cells below are filled in from the run, not from memory.

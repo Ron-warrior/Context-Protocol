@@ -52,10 +52,15 @@ TEXT_EXT = {
 
 PROSE_EXT = {".md", ".rst", ".txt"}
 
+# 3.2.0 — files that are in the corpus but are not code. 3.1.0 made them
+# loadable; their outlines and import edges need their own shapes, because a
+# tag, a CSS selector and a Gradle block header are the declarations here.
+DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
+
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -243,15 +248,66 @@ def load(root: Path) -> list[Source]:
 
 
 def stem_index(files: list[Source]) -> dict[str, str]:
+    """Stem -> path, and (3.2.0) full path -> path.
+
+    A declarative reference names a file by path, not by stem, so
+    `related()` needs the exact key before it falls back to the stem. Two
+    files can share a stem (`a/core.js`, `b/core.js`); only one of them is
+    the file a given `src=` points at.
+    """
     index: dict[str, str] = {}
     for source in files:
+        index.setdefault(source.path.lower(), source.path)
         index.setdefault(Path(source.path).stem.lower(), source.path)
     return index
 
 
+# 3.2.0 — a declarative file's references are quoted and carry extensions:
+# `src="game.js"`, `href="app.css"`, Gradle's `implementation("dep")`. They need
+# their own patterns: IMPORT_RES splits on `.` and would look up the stem `js`.
+REF_RES = (
+    re.compile(r"""(?:src|href)\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE),
+    re.compile(r"""@import\s+['"]([^'"]+)['"]""", re.IGNORECASE),
+    re.compile(r"""url\(\s*['"]?([^'")]+)['"]?\s*\)""", re.IGNORECASE),
+    re.compile(r"""(?:implementation|api|compileOnly|runtimeOnly)\s*\(([^)]+)\)"""),
+)
+
+
+def ref_stem(ref: str) -> str:
+    """`./game.js?x=1` -> `game`. Query strings, fragments and leading `./` or
+    `/` are not part of a file's name, so they are not part of its stem either."""
+    ref = ref.strip().split("?", 1)[0].split("#", 1)[0]
+    while ref.startswith(("./", "/")):
+        ref = ref[2:] if ref.startswith("./") else ref[1:]
+    return Path(ref.rstrip("/")).stem.lower()
+
+
 def related(source: Source, index: dict[str, str]) -> list[str]:
-    """Files this one imports, resolved by stem. One hop, outlines only."""
+    """Files this one imports, one hop. Outlines only, so this is cheap.
+
+    Two vocabularies, because a corpus has two kinds of file. Code imports by
+    stem (`import alpha`); a declarative file references by path
+    (`<script src="game.js">`), and the old split on `.` reduced that to the
+    stem `js`, which no file has — so the HTML entry point of a JS rewrite
+    could not reach the JavaScript it loads, and the related phase emitted
+    nothing for it. A reference also has to keep its directory: `src="a/core.js"`
+    and `src="b/core.js"` are different files sharing a stem, and a stem-only
+    index silently picks the first. Exact paths are tried first, stems second.
+    """
     found: list[str] = []
+    if Path(source.path).suffix.lower() in DECLARATIVE_EXT:
+        refs: list[str] = []
+        for pattern in REF_RES:
+            refs.extend(pattern.findall(source.text))
+        for ref in refs:
+            clean = ref.strip().split("?", 1)[0].split("#", 1)[0]
+            candidates = [clean, ref_stem(clean)]
+            for candidate in candidates:
+                target = index.get(candidate.lower())
+                if target and target != source.path and target not in found:
+                    found.append(target)
+                    break
+        return found
     for pattern in IMPORT_RES:
         for ref in pattern.findall(source.text):
             tail = re.split(r"[.:/\\]", ref.rstrip("/"))[-1]
@@ -261,7 +317,65 @@ def related(source: Source, index: dict[str, str]) -> list[str]:
     return found
 
 
+HTML_TAG_RE = re.compile(r"<\s*([A-Za-z][\w-]*)", re.IGNORECASE)
+HTML_ID_RE = re.compile(r"""\bid\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
+HTML_CLASS_RE = re.compile(r"""\bclass\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
+CSS_SELECTOR_RE = re.compile(r"([^{}\n;]+)\{")
+XML_TAG_RE = re.compile(r"<\s*([A-Za-z_][\w.-]*)", re.IGNORECASE)
+GRADLE_BLOCK_RE = re.compile(r"^\s*([A-Za-z_][\w.]*)\s*(?:\{|\(|=(?![=>]))")
+
+
+def declarative_outline(source: Source) -> list[str]:
+    """The outline a declarative file actually has (3.2.0).
+
+    `outline()` recognises only code declarations, so before this a CSS or
+    HTML file produced *no* map at all — the map phase skipped it, the
+    related phase had nothing to emit for it, and `ctx query --lean` spent
+    none of its map budget looking at it. Each shape here is the line a
+    person scanning the file would read: an HTML tag carrying its id or
+    classes, a CSS selector, an XML element, a Gradle block header.
+    """
+    lines: list[str] = []
+    suffix = Path(source.path).suffix.lower()
+    for number, line in enumerate(source.lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if suffix in (".html", ".htm"):
+            match = HTML_TAG_RE.search(line)
+            if not match:
+                continue
+            id_match = HTML_ID_RE.search(line)
+            class_match = HTML_CLASS_RE.search(line)
+            label = match.group(1).lower()
+            if id_match:
+                label += f"#{id_match.group(1)}"
+            if class_match:
+                label += "." + ".".join(class_match.group(1).split())
+            lines.append(f"{number}: <{label}>")
+        elif suffix == ".css":
+            match = CSS_SELECTOR_RE.match(stripped)
+            if match and match.group(1).strip():
+                lines.append(f"{number}: {match.group(1).strip()[:120]}")
+        elif suffix == ".xml":
+            match = XML_TAG_RE.search(line)
+            if match:
+                name = match.group(1)
+                if ":" in name:
+                    name = name.rsplit(":", 1)[-1]
+                lines.append(f"{number}: <{name}>")
+        elif suffix in (".gradle", ".kts"):
+            match = GRADLE_BLOCK_RE.match(line)
+            if match and match.group(1) not in ("if", "else", "return", "throw"):
+                lines.append(f"{number}: {match.group(1)}")
+        if len(lines) >= MAX_OUTLINE_LINES:
+            break
+    return lines
+
+
 def outline(source: Source) -> list[str]:
+    if Path(source.path).suffix.lower() in DECLARATIVE_EXT:
+        return declarative_outline(source)
     lines: list[str] = []
     for number, line in enumerate(source.lines, start=1):
         if declaration_name(line):
@@ -1699,6 +1813,26 @@ def cmd_selftest(_args) -> int:
             )
             assert "index.html" in body, "the HTML entry point must be rankable"
         checks += 3
+
+        # 3.2.0 — a declarative file that loads still had no map and no edges:
+        # `outline()` recognised only code declarations, and `related()` split
+        # `game.js` on `.` down to the stem `js`. Pinned here, each shape, so
+        # the clean-room corpus is navigable and not merely visible.
+        assert declarative_outline(Source("index.html", '<div id="game" class="hud main"></div>'))[0] == "1: <div#game.hud.main>", \
+            "an HTML outline keeps the tag, its id and its classes"
+        assert declarative_outline(Source("app.css", ".hud { opacity: 1; }"))[0].endswith(".hud"), \
+            "a CSS outline keeps the selector"
+        assert declarative_outline(Source("AndroidManifest.xml", '<manifest package="com.example"/>'))[0].endswith("<manifest>"), \
+            "an XML outline keeps the element name"
+        assert declarative_outline(Source("build.gradle", "dependencies {"))[0] == "1: dependencies", \
+            "a Gradle outline keeps the block header"
+        checks += 4
+
+        game = Source("game.js", "function start() {}\n")
+        entry = Source("index.html", '<script src="game.js"></script>\n')
+        assert related(entry, stem_index([entry, game])) == ["game.js"], \
+            "the HTML entry point must resolve the JS it loads, not the stem 'js'"
+        checks += 1
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
