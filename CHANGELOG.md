@@ -33,6 +33,12 @@ tool. What that means concretely:
   stem `js`, so an HTML entry point could not reach the JS it loads. Tags,
   selectors, elements and block headers now outline, and references resolve by
   full path before stem.
+- **3.3.0 — the declarative corpus is measured, and completeness is gated.**
+  3.2.0's claim rested on "unchanged by construction" for the published
+  corpora. A five-file fixture (HTML entry point, JS, CSS, Android manifest,
+  Gradle) with eight known-answer questions now benches through
+  `ctx bench --queries`, gated on `complete` via the new `--complete-floor`:
+  recall can pass while a multi-fact question is still unanswerable.
 
 ## 2.x — measurement
 

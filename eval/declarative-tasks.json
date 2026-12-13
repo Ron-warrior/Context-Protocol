@@ -1,0 +1,13 @@
+{
+  "corpus": "eval/fixtures/declarative",
+  "tasks": [
+    {"question": "which script file does the entry point load", "answers": ["game.js", "startGame"]},
+    {"question": "what script and stylesheet does the entry point load", "answers": ["game.js", "app.css"]},
+    {"question": "which element id does the game mount use", "answer": "id=\"game\""},
+    {"question": "what css selector styles the hud overlay", "answer": ".hud"},
+    {"question": "what package does the android manifest declare", "answer": "com.example.cleanroom"},
+    {"question": "which activity does the manifest launch", "answer": ".MainActivity"},
+    {"question": "what compile sdk does the gradle build set", "answer": "compileSdk 35"},
+    {"question": "which dependency does the gradle build implement", "answer": "implementation(\"core\")"}
+  ]
+}

@@ -1,0 +1,5 @@
+<manifest package="com.example.cleanroom">
+  <application android:label="cleanroom">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>

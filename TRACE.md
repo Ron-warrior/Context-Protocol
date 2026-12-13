@@ -1452,3 +1452,38 @@ claim here is narrow and checkable: the four files load, outline, and connect.
 
 **Round-trip.** The diff is read back before close, and the CI receipts for the
 pending cells below are filled in from the run, not from memory.
+
+
+
+## Trace: 3.3.0 — the declarative corpus, measured at last
+
+**Frame, written before searching.** 3.2.0's claim rested on "unchanged by
+construction" for the two published corpora, which is true and also not a
+measurement. The acceptance check: a five-file declarative fixture with
+known-answer questions, benched by the product itself, gated on `complete`
+rather than recall, so a partially answered multi-fact question fails the build
+instead of averaging into a pass.
+
+**What the user supplied.** `MinecraftJS-Context` is this protocol applied to a
+pure-JavaScript rewrite — a pasteable skill plus a field guide, with a CI
+checker (`scripts/check-paths.mjs`) that verifies every path the guide names
+exists in the pinned game revision. Two things worth taking: the guide's rule
+against editing generated files (`gen-bundle.js`, `blocktable263.js`, generated
+`docs/*.html`) and its insistence that a static match is a hypothesis, not
+proof. The first becomes 3.4.0; the second is already Mode 4 here.
+
+**What changed.** `eval/fixtures/declarative/` — an HTML entry point loading
+`game.js` and `app.css`, an Android manifest, a Gradle build — and
+`eval/declarative-tasks.json`, eight questions, two of them multi-fact.
+`--complete-floor` gates the `intelligence` policy on the `complete` column
+`bench_rows` already computes: recall 0.75 can hide a 0.5 complete, and the
+unanswerable half is the failure the objective exists to prevent. The
+`primitives` job benches the set and ablates it.
+
+**What it does not measure.** Eight questions over five files is a smoke test
+for method, the same limit `eval/tasks.json` carries. It proves the declarative
+shapes are retrievable and gated; it does not rank this tool on JS or Android
+corpora generally, and the number should not be quoted as if it did.
+
+**Round-trip.** Diff read back before close. The complete figure below is
+pending the push and is filled from the CI receipt, not predicted here.

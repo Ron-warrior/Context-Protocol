@@ -788,3 +788,20 @@ is not a pass; it is an honest place to fill in the CI receipt after the push.
 
 **Every number above carries its command once the job reports.** Pending is not
 passed; the cells are filled from the CI receipts after the push.
+
+
+
+## 3.3.0 — declarative questions, gated on complete
+
+Command: `ctx bench eval/fixtures/declarative --queries eval/declarative-tasks.json --complete-floor 0.9`
+(8 questions, 2 multi-fact, over a 5-file HTML/JS/CSS/XML/Gradle fixture).
+
+| claim | evidence | result |
+| --- | --- | --- |
+| every fact present, or the build fails | `--complete-floor 0.9` in the `primitives` job | pending this push |
+| recall alone is not the gate | `complete` column already computed by `bench_rows`; the floor reads it | true by construction of the flag, measured by the job |
+| 3.2.0 shapes retrievable end to end | the 8 answers span `src=` resolution, a CSS selector, a manifest package/activity, and Gradle `compileSdk`/`implementation` | pending this push |
+
+**Not a corpus ranking.** Eight questions over five files proves the shapes are
+retrievable and gated. It does not rank this tool on JS or Android corpora
+generally, and the figure should not be quoted as if it did.

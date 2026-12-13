@@ -330,6 +330,14 @@ jobs:
           qsweep=$?
           python3 ctx.py bench eval/fixtures/ladder --queries eval/tasks.json --ablate >> primitives.txt 2>&1
           qablate=$?
+          # 3.3.0 — the declarative corpus gets the same treatment: a question
+          # set over HTML/CSS/XML/Gradle files, gated on complete, because
+          # recall can pass while a multi-fact question is still unanswerable.
+          echo "--- the declarative corpus, gated on complete ---"
+          python3 ctx.py bench eval/fixtures/declarative --queries eval/declarative-tasks.json --complete-floor 0.9 >> primitives.txt 2>&1
+          decl=$?
+          python3 ctx.py bench eval/fixtures/declarative --queries eval/declarative-tasks.json --ablate >> primitives.txt 2>&1
+          declablate=$?
           tail -n 80 primitives.txt
           {
             echo '### primitives: sweep, ablation, default-set misses'
@@ -337,4 +345,4 @@ jobs:
             cat primitives.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          exit $((sweep || ablate || csweep || misses || qsweep || qablate))
+          exit $((sweep || ablate || csweep || misses || qsweep || qablate || decl || declablate))

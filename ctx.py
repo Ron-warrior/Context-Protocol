@@ -60,7 +60,7 @@ DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -1606,6 +1606,23 @@ def cmd_bench(args) -> int:
             )
             return 1
         print(f"\nfloor held: intelligence recall {got:.3f} >= {floor:.3f}")
+    # 3.3.0 — completeness gets its own floor. Recall says how much evidence
+    # arrived; complete says whether the question can be answered at all. A
+    # floor on recall alone lets a context carrying two of three facts pass
+    # forever as 0.67, which is exactly the partial-answer failure the
+    # intelligence-first objective exists to prevent.
+    complete_floor = getattr(args, "complete_floor", None)
+    if complete_floor is not None:
+        complete_by_name = {name: complete for _r, _t, _o, _m, name, complete in rows}
+        got_c = complete_by_name.get("intelligence", 0.0)
+        if got_c < complete_floor:
+            print(
+                f"\nCOMPLETE FLOOR MISSED: intelligence complete {got_c:.3f} < {complete_floor:.3f} "
+                f"on {args.path} ({len(queries)} queries, budget {args.budget})",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"\nfloor held: intelligence complete {got_c:.3f} >= {complete_floor:.3f}")
     return 0
 
 
@@ -2079,6 +2096,11 @@ def main(argv: list[str] | None = None) -> int:
         help="exit 1 when intelligence recall falls below this; makes the bench a "
              "regression test CI can enforce, and a failure the only report that "
              "reaches the agent",
+    )
+    p_bench.add_argument(
+        "--complete-floor", type=float, default=None,
+        help="exit 1 when intelligence complete (every fact present) falls below "
+             "this; recall can pass while a question is still unanswerable",
     )
     p_bench.add_argument(
         "--phases", default=None,

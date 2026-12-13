@@ -1,0 +1,9 @@
+plugins { id "java" }
+
+android {
+    compileSdk 35
+}
+
+dependencies {
+    implementation("core")
+}

@@ -105,6 +105,8 @@ ctx bench . --queries 100            # recall, then tokens, then ms
 ctx bench . --sweep 1000,2000,4000   # recall per budget, and the knee
 ctx bench . --ablate                 # what each phase costs in recall and tokens
 ctx bench . --queries eval/tasks.json # your own questions, with known answers
+ctx bench . --queries eval/tasks.json --complete-floor 0.9 # every fact, or fail
+ctx bench eval/fixtures/declarative --queries eval/declarative-tasks.json --complete-floor 0.9 # declarative shapes, gated
 python3 eval/compare_graphify.py <repo> <graph.json>     # head-to-head
 ```
 
