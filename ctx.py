@@ -60,7 +60,7 @@ DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.3.0"
+__version__ = "3.3.1"
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -1277,6 +1277,48 @@ def queries_for(args, files: list[Source]) -> list[dict]:
     return queries_from_file(Path(raw))
 
 
+def missing_facts(context: str, queries: list[dict]) -> list[str]:
+    """Every fact a question needed that its context did not carry.
+
+    One entry per fact, in query order. This is the unit of both reports:
+    `bench --diagnose` counts these, and `next` names them. Before 3.3.1 `next`
+    took one entry per file holding a missing fact, so a name that lives in ten
+    files read as ten misses while diagnose counted one — the same run, two
+    numbers, and the reviewer has no way to tell which fixes what.
+    """
+    low = context.lower()
+    out: list[str] = []
+    for query in queries:
+        for needle in query["needles"]:
+            if needle.lower() not in low:
+                out.append(needle)
+    return out
+
+
+def query_search(query: dict) -> tuple[list[str], str]:
+    """The words to rank on and the phrase to match, from a question.
+
+    Every fact the question needs is searched for, not just the first. A
+    multi-fact task whose second fact is never queried is scored on retrieval
+    that was never attempted, which would make `complete` measure luck. A
+    single-fact task keeps the lookup tier, because it has a phrase to match
+    verbatim; a multi-fact one has no single phrase, and applying the tier to
+    its first fact ranks by one needle while grading on several.
+
+    One derivation for every caller: bench, diagnose, next and the scorer's
+    baseline. Before 3.3.1 diagnose and next kept private copies that searched
+    only a multi-fact question's first fact; only bench searched every fact.
+    """
+    needles = query["needles"]
+    words: list[str] = []
+    for needle in needles:
+        for word in words_of(needle):
+            if word not in words:
+                words.append(word)
+    phrase = needles[0] if len(needles) == 1 else ""
+    return words, phrase
+
+
 def bench_rows(
     corpus: Corpus,
     queries: list[dict],
@@ -1330,18 +1372,7 @@ def bench_rows(
         over = 0
         started = time.perf_counter()
         for query in queries:
-            needles = query["needles"]
-            # Every fact the question needs is searched for, not just the first.
-            # A multi-fact task whose second fact is never queried is scored on
-            # retrieval that was never attempted, which would make the complete
-            # metric measure luck. A single-fact task keeps the lookup tier; a
-            # multi-fact one has no single phrase to match verbatim.
-            words: list[str] = []
-            for needle in needles:
-                for word in words_of(needle):
-                    if word not in words:
-                        words.append(word)
-            phrase = needles[0] if len(needles) == 1 else ""
+            words, phrase = query_search(query)
             context, used = build(words, phrase)
             total_tokens += used
             if used > budget:
@@ -1535,31 +1566,35 @@ def cmd_bench(args) -> int:
         missing_file = 0
         positions: list[int] = []
         for query in queries:
-            needles = query["needles"]
-            words = words_of(needles[0])
-            # `intelligence` now lives inside bench_rows; call the same engine
-            # directly rather than resurrecting a closure that no longer exists.
+            words, phrase = query_search(query)
+            # The same engine and the same test `bench_rows` grades on, so this
+            # classification cannot describe a different context than the table
+            # printed above it.
             context = build_context(
-                corpus, words, args.budget, phrase=needles[0], phases=phases
+                corpus, words, args.budget, phrase=phrase, phases=phases
             )[0]
-            if recall_of(context, needles) >= 1.0:
-                continue
-            missed += 1
-            holders = [s.path for s in files if needles[0] in s.text]
-            if not holders:
-                missing_file += 1
-                continue
-            ranked_list = [source.path for _score, source in rank(files, words, needles[0])]
-            ranked_paths = set(ranked_list)
-            hit = [path for path in holders if path in ranked_paths]
-            if not hit:
-                not_ranked += 1
-            else:
-                not_emitted += 1
-                # Which rank did the file holding the answer sit at? A file inside
-                # the top ranks that still never surfaced is a phase bug, not a
-                # budget one, and the two need opposite fixes.
-                positions.append(min(ranked_list.index(path) for path in hit) + 1)
+            # The unit `next` lists, and the only test in the codebase for whether
+            # a fact arrived. One function, so the number that classifies and the
+            # number that names a fix cannot disagree again.
+            for needle in missing_facts(context, [query]):
+                missed += 1
+                holders = [s.path for s in files if needle in s.text]
+                if not holders:
+                    missing_file += 1
+                    continue
+                ranked_list = [
+                    source.path for _score, source in rank(files, words, phrase)
+                ]
+                ranked_paths = set(ranked_list)
+                hit = [path for path in holders if path in ranked_paths]
+                if not hit:
+                    not_ranked += 1
+                else:
+                    not_emitted += 1
+                    # Which rank did the file holding the answer sit at? A file
+                    # inside the top ranks that still never surfaced is a phase
+                    # bug, not a budget one, and the two need opposite fixes.
+                    positions.append(min(ranked_list.index(path) for path in hit) + 1)
         detail = ""
         if positions:
             positions.sort()
@@ -1569,7 +1604,7 @@ def cmd_bench(args) -> int:
                 f"within top 10: {inside}/{len(positions)})"
             )
         print(
-            f"\ndiagnose: {missed} misses -- never ranked: {not_ranked}, "
+            f"\ndiagnose: {missed} missing facts -- never ranked: {not_ranked}, "
             f"ranked but not emitted: {not_emitted}, absent from corpus: {missing_file}{detail}"
         )
 
@@ -1651,54 +1686,56 @@ def cmd_next(args) -> int:
     phases = phases_of(getattr(args, "phases", None))
     misses: list[dict] = []
     for query in queries:
-        needle = query["needles"][0]
-        words = words_of(needle)
+        words, phrase = query_search(query)
         chunks = plan_context(
-            corpus, words, args.budget, phrase=needle, phases=phases
+            corpus, words, args.budget, phrase=phrase, phases=phases
         )
         context = render_context(chunks)[0] if chunks else ""
-        if recall_of(context, query["needles"]) >= 1.0:
-            continue
-        holders = [source for source in corpus.files if needle in source.text]
-        if not holders:
-            continue
-        ranked_paths = [
-            source.path for _score, source in rank(corpus.files, words, needle)
-        ]
-        for holder in holders:
-            hits = hit_lines(holder, [needle.lower()])
-            if not hits:
-                continue
-            line = hits[0]
-            position = (
-                ranked_paths.index(holder.path) + 1
-                if holder.path in ranked_paths else 0
-            )
-            covering = [
-                chunk for chunk in chunks
-                if chunk.path == holder.path and chunk.kind != "map"
-                and chunk.start <= line < chunk.end
+        # One entry per missing FACT, with every file that holds it listed as a
+        # location. The first version made one entry per file, so a fact present
+        # in ten files (`streamGen`) read as ten misses, and the same CI run that
+        # `bench --diagnose` counted as three read as twelve. Both now ask
+        # `missing_facts`, so neither can drift from the other.
+        for needle in missing_facts(context, [query]):
+            holders = [source for source in corpus.files if needle in source.text]
+            ranked_paths = [
+                source.path for _score, source in rank(corpus.files, words, phrase)
             ]
-            if covering:
-                # Reachable only when the block covering this line still does not
-                # contain the needle in its rendered text. The previous version
-                # also had a "line emitted but needle absent" branch, which cannot
-                # fire while the needle is on that line — an unreachable
-                # classification is worse than none, so it is gone.
-                why = "the block covering this line omits the needle after clipping"
-            elif position == 0:
-                why = "file never ranked"
-            elif position <= 10:
-                why = "ranked in the top 10; the chosen blocks missed the line"
-            else:
-                why = f"ranked {position}; never reached"
-            misses.append({
-                "needle": needle,
-                "path": holder.path,
-                "line": line + 1,
-                "rank": position,
-                "why": why,
-            })
+            locations: list[dict] = []
+            for holder in holders:
+                hits = hit_lines(holder, [needle.lower()])
+                if not hits:
+                    continue
+                line = hits[0]
+                position = (
+                    ranked_paths.index(holder.path) + 1
+                    if holder.path in ranked_paths else 0
+                )
+                covering = [
+                    chunk for chunk in chunks
+                    if chunk.path == holder.path and chunk.kind != "map"
+                    and chunk.start <= line < chunk.end
+                ]
+                if covering:
+                    # Reachable only when the block covering this line still does
+                    # not contain the needle in its rendered text. The previous
+                    # version also had a "line emitted but needle absent" branch,
+                    # which cannot fire while the needle is on that line — an
+                    # unreachable classification is worse than none, so it is gone.
+                    why = "the block covering this line omits the needle after clipping"
+                elif position == 0:
+                    why = "file never ranked"
+                elif position <= 10:
+                    why = "ranked in the top 10; the chosen blocks missed the line"
+                else:
+                    why = f"ranked {position}; never reached"
+                locations.append({
+                    "path": holder.path,
+                    "line": line + 1,
+                    "rank": position,
+                    "why": why,
+                })
+            misses.append({"needle": needle, "locations": locations})
 
     if getattr(args, "json", False):
         print(json.dumps({
@@ -1711,12 +1748,15 @@ def cmd_next(args) -> int:
         return 0
 
     scope = " (code-only)" if getattr(args, "code_only", False) else ""
-    print(f"next: {len(misses)} misses on {args.path} "
+    print(f"next: {len(misses)} missing facts on {args.path} "
           f"({len(queries)} queries, rare<={args.rare}, budget {args.budget}){scope}")
     for number, miss in enumerate(misses, 1):
-        where = f"rank {miss['rank']}" if miss["rank"] else "never ranked"
         print(f"{number}. {miss['needle']}")
-        print(f"   {miss['path']}:{miss['line']} ({where}) -- {miss['why']}")
+        if not miss["locations"]:
+            print("   absent from the corpus")
+        for location in miss["locations"]:
+            where = f"rank {location['rank']}" if location["rank"] else "never ranked"
+            print(f"   {location['path']}:{location['line']} ({where}) -- {location['why']}")
     return 0
 
 
@@ -1798,6 +1838,16 @@ def cmd_selftest(_args) -> int:
             "an {answer} task must become a needle"
         checks += 2
 
+    # 3.3.1 — one derivation of the search words, for bench, diagnose, next and
+    # the baseline. A multi-fact question searches every fact and has no phrase;
+    # a single fact keeps its phrase for the lookup tier.
+    words, phrase = query_search({"needles": ["refresh_token", "sessions.db"]})
+    assert "refresh" in words and "sessions" in words, f"every fact must be searched: {words}"
+    assert phrase == "", "a multi-fact question has no single phrase"
+    words, phrase = query_search({"needles": ["refresh_token"]})
+    assert phrase == "refresh_token", "a single fact keeps its phrase"
+    checks += 3
+
     # A path typo and a repository with no code both load to zero files, and the
     # message that follows has to tell them apart. This asserts the load half: on
     # a project that has not started, nothing may raise.
@@ -1849,6 +1899,17 @@ def cmd_selftest(_args) -> int:
         entry = Source("index.html", '<script src="game.js"></script>\n')
         assert related(entry, stem_index([entry, game])) == ["game.js"], \
             "the HTML entry point must resolve the JS it loads, not the stem 'js'"
+        checks += 1
+
+        # 3.2.0 claimed a full path beats a shared stem, and nothing tested it
+        # until 3.3.1. Two files share the stem `core`; the entry point names one.
+        shared = [
+            Source("a/core.js", "function aOne() {}\n"),
+            Source("b/core.js", "function bOne() {}\n"),
+        ]
+        picky = Source("index.html", '<script src="b/core.js"></script>\n')
+        assert related(picky, stem_index(shared + [picky])) == ["b/core.js"], \
+            "src=\"b/core.js\" must not resolve to the a/core.js that shares its stem"
         checks += 1
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -2011,6 +2072,18 @@ def cmd_selftest(_args) -> int:
         queries = auto_queries(files, 5)
         assert isinstance(queries, list), "auto_queries must return a list"
         checks += 1
+
+        # 3.3.1 — one missing fact is one miss, however many files hold it. The
+        # 3-vs-12 defect in one line: `streamGen` lived in ten files, so a count
+        # taken over files said ten and a count taken over facts said one. Both
+        # commands now call `missing_facts`, so the number that names a fix is
+        # derived from the number that counted the failure.
+        assert missing_facts("alpha gamma", [{"needles": ["alpha"]},
+                                             {"needles": ["beta"]}]) == ["beta"], \
+            "a present fact is not missing, an absent one is"
+        assert len(missing_facts("gamma", [{"needles": ["alpha", "beta", "delta"]}])) == 3, \
+            "three missing facts of one question count three, not one question"
+        checks += 2
 
     print(f"PASS: {checks} checks")
     return 0

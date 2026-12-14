@@ -39,6 +39,16 @@ tool. What that means concretely:
   Gradle) with eight known-answer questions now benches through
   `ctx bench --queries`, gated on `complete` via the new `--complete-floor`:
   recall can pass while a multi-fact question is still unanswerable.
+- **3.3.1 — the commands agree about the same run.** 3.3.0's own CI reported the
+  freellmapi corpus twice: `bench --diagnose` counted 3 misses and `next` names
+  12. They were counting different things — `next` wrote one entry per file
+  holding a missing fact, and `streamGen` lives in ten files. Three facts were
+  missing and one of them appeared ten times. `next` now writes one entry per
+  missing fact with its locations beneath it, so the number that names the fixes
+  is the number that counted the failures. The same revision gives bench,
+  diagnose, next and the scorer's baseline one derivation of the search words
+  (`query_search()`); `diagnose` and `next` had kept private copies that searched
+  only a multi-fact question's first fact.
 
 ## 2.x — measurement
 

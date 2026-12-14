@@ -36,6 +36,30 @@ jobs:
           ablate=$?
           tail -n 40 real.txt
           exit $((sweep || ablate))
+      - name: The two miss-counting commands must agree
+        run: |
+          set -uo pipefail
+          # The same corpus, the same questions, the same run: `diagnose` counts
+          # missing facts and `next` names them, so the two headers must print the
+          # same number. 3.3.0 shipped them ten apart (diagnose 3, next 12) because
+          # `next` wrote one entry per file holding a missing fact. A number that
+          # describes a different thing than the fix list beneath it is worse than
+          # no number, so the disagreement fails the job.
+          flags="--queries 25 --rare 1"
+          python3 ctx.py bench corpus $flags --diagnose > agree-bench.txt 2>&1 || {
+            echo "diagnose run failed"; cat agree-bench.txt; exit 1; }
+          python3 ctx.py next corpus $flags > agree-next.txt 2>&1 || {
+            echo "next run failed"; cat agree-next.txt; exit 1; }
+          diagnosed=$(grep -o 'diagnose: [0-9]* missing facts' agree-bench.txt | grep -o '[0-9]*')
+          named=$(grep -o 'next: [0-9]* missing facts' agree-next.txt | grep -o '[0-9]*')
+          echo "diagnose: ${diagnosed:-<none>}   next: ${named:-<none>}"
+          cat agree-bench.txt agree-next.txt
+          if [ -z "$diagnosed" ] || [ -z "$named" ]; then
+            echo "one of the two commands printed no count"; exit 1
+          fi
+          if [ "$diagnosed" != "$named" ]; then
+            echo "miss counts disagree: diagnose $diagnosed, next $named"; exit 1
+          fi
 
 
   ctx:

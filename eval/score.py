@@ -107,9 +107,12 @@ def baseline(corpus: Path, tasks: list[dict], budget: int) -> None:
         return
     chunks = []
     for task in tasks:
-        words = ctx.words_of(task["question"])
+        # The same derivation `ctx bench` uses for a question. The question is the
+        # single "needle" here, so the phrase is the question itself, as it was
+        # before; routing it through `query_search` only removes a second copy.
+        words, phrase = ctx.query_search({"needles": [task["question"]]})
         produced, _used, _chunks = ctx.build_context(
-            ctx.Corpus(files), words, budget, phrase=task["question"]
+            ctx.Corpus(files), words, budget, phrase=phrase
         )
         chunks.append(produced)
     text = "\n".join(chunks)

@@ -767,8 +767,8 @@ verbatim.
 
 | claim | evidence | result |
 | --- | --- | --- |
-| HTML/CSS/XML/Gradle load and rank | new CI step *The clean-room JS rewrite, before any source exists* | pending this push |
-| binary assets stay invisible | same step, `image.png` must not appear in the map | pending this push |
+| HTML/CSS/XML/Gradle load and rank | CI step *The clean-room JS rewrite, before any source exists*, run 49181378431 job `ctx` | passed: all four names in `ctx map`; `index.html` in the query output |
+| binary assets stay invisible | same step, `image.png` must not appear in the map | passed: the step fails the job if it does |
 | published numbers unchanged | freellmapi is TypeScript and the ladder fixture Python; neither has the new extensions | true by construction, not re-run here |
 | `best_hit_lines` definition inversion | arithmetic checked, 1+2=3 for a declaration vs 2 for a two-word mention | rejected before any commit |
 
@@ -781,9 +781,9 @@ is not a pass; it is an honest place to fill in the CI receipt after the push.
 
 | claim | evidence | result |
 | --- | --- | --- |
-| HTML/CSS/XML/Gradle outline | five selftest assertions, one per shape | pending this push |
-| `src="game.js"` resolves from the HTML entry point | selftest assertion on `related()`; CI step on the clean-room corpus | pending this push |
-| a full path beats a shared stem (`a/core.js` vs `b/core.js`) | `stem_index()` keys full paths; `related()` tries path first | pending this push |
+| HTML/CSS/XML/Gradle outline | five selftest assertions, one per shape | passed: `ctx selftest` in job `ctx`, run 49181378431 |
+| `src="game.js"` resolves from the HTML entry point | selftest assertion on `related()`; CI step on the clean-room corpus | passed: same run, `game.js` in `decl-related.txt` |
+| a full path beats a shared stem (`a/core.js` vs `b/core.js`) | **not pinned until 3.3.1.** 3.2.0 shipped this claim with no assertion behind it | assertion added in 3.3.1; first CI run pending that push |
 | published numbers unchanged | neither benchmark corpus holds these extensions, so outline/reference changes cannot move them | true by construction, not re-run here |
 
 **Every number above carries its command once the job reports.** Pending is not
@@ -798,10 +798,94 @@ Command: `ctx bench eval/fixtures/declarative --queries eval/declarative-tasks.j
 
 | claim | evidence | result |
 | --- | --- | --- |
-| every fact present, or the build fails | `--complete-floor 0.9` in the `primitives` job | pending this push |
+| every fact present, or the build fails | `--complete-floor 0.9` in the `primitives` job, run 49181378431 | passed: `floor held: intelligence complete 1.000 >= 0.900` |
 | recall alone is not the gate | `complete` column already computed by `bench_rows`; the floor reads it | true by construction of the flag, measured by the job |
-| 3.2.0 shapes retrievable end to end | the 8 answers span `src=` resolution, a CSS selector, a manifest package/activity, and Gradle `compileSdk`/`implementation` | pending this push |
+| 3.2.0 shapes retrievable end to end | the 8 answers span `src=` resolution, a CSS selector, a manifest package/activity, and Gradle `compileSdk`/`implementation` | passed: recall 1.000, complete 1.000, 168 tokens |
+
+**One warning the run makes visible.** On this set `grep` (92 tokens) and `lean`
+(148) both match `intelligence` at complete 1.000, and `intelligence` costs 168.
+Five files of 9–11 lines fit in anyone's budget, so the fixture cannot separate
+the policies — it proves the shapes are retrievable and gated, nothing more. Day
+6 of the programme exists to replace a set that everything scores 1.000 on.
+
+**3.3.0 on the other sets, from the same run** (job `primitives`, run 49181378431):
+
+| set | what the receipt shows | value |
+| --- | --- | --- |
+| identifier (50, rare 2) sweep | complete at 1000 / 2000 / 4000; knee | 0.980 / 0.980 / 0.980; 935 / 1,820 / 3,439 tokens; knee 1000 |
+| questions (14, ladder) sweep | complete at 500 / 1000 / 2000 / 4000 | 0.929 / 1.000 / 1.000 / 1.000; 458 / 807 / 972 / 972 tokens; knee 1000 |
+| questions (14, ladder) policies at 1000 | intelligence / grep / lean | 1.000 at 807 tokens / 1.000 at 686, **over 2/14** / 0.714 recall, **0.643 complete**, 338 |
+| questions (14, ladder) ablation | body / excerpt / map / related / call / twohop | −0.714 recall (−436 tokens) / 0 (−31) / 0 (−34) / 0 (−18) / 0 (−42) / 0 (+0) |
+| code-only (50, rare 1) sweep | — | **not read**: the log's `tail -n 80` cut it. The full output is in the job's step summary, which I did not fetch |
+| identifier (50) ablation | — | **not read**, same cause |
+
+**Not read, therefore not claimed:** the code-only sweep and the identifier
+ablation. The step summary holds the whole `primitives.txt`; reading it is the
+first action of Day 2, before any number is quoted.
 
 **Not a corpus ranking.** Eight questions over five files proves the shapes are
 retrievable and gated. It does not rank this tool on JS or Android corpora
 generally, and the figure should not be quoted as if it did.
+
+
+
+## 3.3.1 — the commands agree about the same run
+
+Receipts: run 49181378431, commit `becd040`, corpus `freellmapi@dc8228cd`
+(**927 files**, not the 795 of the 3.0.x rows — the corpus moved, so nothing
+below is comparable with those rows).
+
+Command: `ctx bench corpus --queries 100` and its variants, job `ctx`.
+
+| set | policy | recall (95%) | complete | tokens | over |
+| --- | --- | --- | --- | --- | --- |
+| normal (100) | **intelligence** | **0.980** (0.930–0.994) | 0.980 | 917 | – |
+| normal (100) | lean | 0.670 (0.573–0.754) | 0.670 | 791 | – |
+| normal (100) | grep | 1.000 (0.963–1.000) | 1.000 | 963,070 | **100/100** |
+| normal (100) | read_all | 1.000 (0.963–1.000) | 1.000 | 2,374,036 | **100/100** |
+| hard (100) | intelligence | 0.970 (0.915–0.990) | 0.970 | 912 | – |
+| hard (100) | lean | 0.620 (0.522–0.709) | 0.620 | 759 | – |
+| code-only (100) | intelligence | 0.960 (0.902–0.984) | 0.960 | 972 | – |
+| code-only (100) | lean | 0.520 (0.423–0.615) | 0.520 | 875 | – |
+
+**The defect this revision fixes, and how it was found.** On the hard set the
+same run printed two numbers for the same failures:
+
+```
+diagnose: 3 misses -- never ranked: 0, ranked but not emitted: 3
+next: 12 misses on corpus (100 queries, rare<=1, budget 1000)
+```
+
+`next` wrote one entry per file holding a missing fact. The twelve entries cover
+three needles: `key_budget_webhook` once, `tPLATFORM` once, `streamGen` ten times,
+because `streamGen` appears in ten files. The reviewer reading "12 misses" would
+be planning twelve fixes for three problems. `next` now writes one entry per
+missing fact with its locations beneath it, and both commands call
+`missing_facts()`, so the count that classifies and the list that names a fix
+cannot disagree again. CI asserts the two headers print the same number.
+
+**The knee is unchanged at 1,000.** `--sweep 1000,4000,16000` on the same corpus:
+complete 0.960 at all three, 942 / 3,501 / 11,489 tokens. Spending 16,000 tokens
+answers exactly the tasks 1,000 answers.
+
+**Ablation, hard set at 1,000** (`--ablate`, 25 queries):
+
+| removed | recall | d recall | d tokens |
+| --- | --- | --- | --- |
+| body | 0.080 | **−0.880** | −13 |
+| excerpt | 0.960 | 0.000 | +2 |
+| map | 0.960 | 0.000 | −1 |
+| related | 0.960 | 0.000 | −24 |
+| call | 0.960 | 0.000 | −16 |
+| twohop | 0.960 | 0.000 | +0 |
+
+The `body` line is the whole argument for the phase order: removing it costs
+twenty-two of twenty-five answers and saves thirteen tokens, because the budget
+is then spent on maps and outlines that cannot answer the question. The other
+five phases are token-neutral here — an identifier lookup is answered by the
+body of the top file — which is exactly why the question sets exist and why
+Day 2 of the programme costs every phase on all three sets before any is cut.
+
+**What is not claimed.** No number above is a statement about a JS rewrite or an
+Android project: the corpora are TypeScript and Python. The 3.3.0 declarative
+set is eight questions over five files and separates nothing.

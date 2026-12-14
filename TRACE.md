@@ -1487,3 +1487,76 @@ corpora generally, and the number should not be quoted as if it did.
 
 **Round-trip.** Diff read back before close. The complete figure below is
 pending the push and is filled from the CI receipt, not predicted here.
+
+
+
+## Trace: 3.3.1 — the commands disagreed, and the first two explanations were wrong
+
+**Frame, written before searching.** Day 1 of the two-week programme: close 3.3.0
+from its receipts, then open a shortcoming register. The acceptance check for the
+day was narrower than that and is what got done: read the finished CI run, fill
+every pending scoreboard cell from it, and if the run shows a defect, fix the
+defect before filing any number as a pass.
+
+**What the receipts said.** Run 49181378431, commit `becd040`, all five jobs
+green. The corpus had moved: `freellmapi@dc8228cd` is **927 files**, not the 795
+of every 3.0.x row, so those rows and these are different corpora and are not
+compared in this file. Normal 100: intelligence recall 0.980 / complete 0.980 /
+917 tokens, lean 0.670 / 791, grep 1.000 / 1.000 / 963,070 tokens over budget
+100/100. Hard 100: 0.970 / 912. Code-only 100: 0.960 / 972. The knee stayed at
+1,000: `--sweep 1000,4000,16000` answers the same 24 of 25 tasks at 942, 3,501
+and 11,489 tokens.
+
+**The defect.** The same job printed two counts of the same failures:
+
+```
+diagnose: 3 misses -- never ranked: 0, ranked but not emitted: 3
+next: 12 misses on corpus (100 queries, rare<=1, budget 1000)
+```
+
+**Two wrong diagnoses before the right one.** The first was that `next` searched
+only `needles[0]` while `bench_rows` searched every fact — plausible, since
+3.0.1 fixed exactly that in `bench_rows` and the fix had not been propagated. It
+is wrong for this run: every auto-generated question has one needle, so there is
+no second fact to miss. The second was that the two commands counted different
+units, questions versus facts. Also wrong: 14 of the 25 queries are single-fact.
+What the `next` output actually shows is that its twelve entries carry **three
+distinct needles** — `key_budget_webhook`, `tPLATFORM`, and `streamGen` ten times
+— because it wrote one entry per *file holding* a missing fact, and `streamGen`
+appears in ten files. Three facts, one of them in ten places.
+
+Both wrong explanations were written into code comments and the changelog before
+being checked against the printed list, and were removed when the list
+contradicted them. That is the Mode 4 failure this project keeps finding: the
+explanation that fits the shape of a past defect is not evidence about this one.
+
+**What changed.** `missing_facts(context, queries)` is now the only test for
+whether a fact arrived; `bench --diagnose` and `ctx next` both call it, so the
+number that classifies and the list that names a fix cannot disagree. `next`
+writes one entry per missing fact, with each file that holds it listed beneath
+it, and an explicit "absent from the corpus" line when there are none. The
+`real-corpus` job gained a step that runs both commands on the same corpus and
+fails the job if the two headers print different numbers — the same kind of
+guard as the interval invariant, at the place the failure appeared.
+
+**Also in this revision.** `query_search()` becomes the one derivation of a
+question's search words and phrase, used by `bench_rows`, `diagnose`, `next` and
+`eval/score.py`'s baseline. Two of those had private copies that searched only a
+multi-fact question's first fact (`diagnose`, `next`); the scorer's baseline had
+no copy of the needles and is routed through the same function only so there is
+one derivation to read. And the 3.2.0
+claim that a full path beats a shared stem had no assertion behind it — the
+scoreboard cell claimed it while nothing tested it. A test now does:
+`src="b/core.js"` must not resolve to the `a/core.js` that shares its stem.
+
+**What it does not measure.** Whether the count fix changes any retrieval number:
+it cannot, because it only changes how misses are reported. The `next` shape
+changed (`misses[].locations[]` instead of `misses[].path`); nothing in this
+repository parses it, and `--json` is documented as unstable until Day 8 of the
+programme. No number in this entry was predicted; each is copied from the run
+named beside it, and the two I could not read are marked not read rather than
+estimated.
+
+**Round-trip.** Diff read back region by region after the three rewrites of
+`next` and `diagnose`, which is how the dropped `missed += 1` and the stale
+`low_context` were caught before the commit.

@@ -4,7 +4,7 @@ How an agent should spend tokens inside a codebase: rank the files for the
 question, read the block that answers it, and measure whether the answer arrived.
 Evidence in FINDINGS.md, the trace in TRACE.md, the numbers in SCOREBOARD.md.
 
-Version: 3.3.0 — intelligence first, then tokens, then speed
+Version: 3.3.1 — intelligence first, then tokens, then speed
 
 ---
 
