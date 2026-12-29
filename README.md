@@ -1,5 +1,8 @@
 # Context Protocol
 
+[![selftest](https://github.com/Ron-warrior/Context-Protocol/actions/workflows/selftest.yml/badge.svg)](https://github.com/Ron-warrior/Context-Protocol/actions/workflows/selftest.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 How an agent should spend tokens inside a codebase: rank the files for the
 question, read the block that answers it, and measure whether the answer arrived.
 Evidence in FINDINGS.md, the trace in TRACE.md, the numbers in SCOREBOARD.md.
