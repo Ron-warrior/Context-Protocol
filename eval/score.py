@@ -69,28 +69,54 @@ def selected_text(corpus: Path, submission: dict) -> tuple[str, int]:
     return "\n".join(pieces), spans
 
 
-def score(text: str, tasks: list[dict]) -> tuple[float, list[dict]]:
+def task_answers(task: dict) -> list[str]:
+    """Every fact a task needs: `answers` (multi-fact) or `answer` (single).
+
+    eval/tasks.json holds both shapes; reading only `answer` raised a KeyError
+    on every multi-fact task. Recall is measured over facts, like `ctx bench`;
+    complete is measured over tasks, like `ctx bench`'s `complete` column.
+    """
+    answers = task.get("answers")
+    if answers:
+        return [str(answer) for answer in answers]
+    if "answer" not in task:
+        raise SystemExit(f"task has neither 'answer' nor 'answers': {task.get('question')!r}")
+    return [str(task["answer"])]
+
+
+def score(text: str, tasks: list[dict]) -> tuple[float, float, list[dict]]:
     low = text.lower()
     rows: list[dict] = []
+    total = 0
+    found_total = 0
+    complete = 0
     for task in tasks:
-        found = task["answer"].lower() in low
+        answers = task_answers(task)
+        present = [answer.lower() in low for answer in answers]
+        total += len(answers)
+        found_total += sum(present)
+        if all(present):
+            complete += 1
         rows.append({
             "question": task["question"],
-            "answer": task["answer"],
-            "found": found,
+            "missing": [answer for answer, ok in zip(answers, present) if not ok],
         })
-    hits = sum(1 for row in rows if row["found"])
-    return (hits / len(tasks) if tasks else 0.0), rows
+    recall = found_total / total if total else 0.0
+    complete_rate = complete / len(tasks) if tasks else 0.0
+    return recall, complete_rate, rows
 
 
 def report(label: str, produced: str, used: int, spans: int, tasks: list[dict]) -> float:
-    recall, rows = score(produced, tasks)
+    recall, complete, rows = score(produced, tasks)
     per_1k = recall / (used / 1000.0) if used else 0.0
     print(f"\n{label}")
-    print(f"  recall {recall:.3f}   tokens {used}   spans {spans}   recall/1k {per_1k:.3f}")
-    missed = [row for row in rows if not row["found"]]
-    for row in missed:
-        print(f"  missed: {row['answer']!r} ({row['question']})")
+    print(
+        f"  recall {recall:.3f}   complete {complete:.3f}   tokens {used}   "
+        f"spans {spans}   recall/1k {per_1k:.3f}"
+    )
+    for row in rows:
+        for missing in row["missing"]:
+            print(f"  missed: {missing!r} ({row['question']})")
     return recall
 
 
@@ -126,7 +152,10 @@ def main() -> int:
     parser.add_argument("--submission", required=True, help="JSON of the ranges or files chosen")
     parser.add_argument("--tasks", default=str(ROOT / "eval" / "tasks.json"))
     parser.add_argument("--corpus", default=None, help="override the corpus path in tasks.json")
-    parser.add_argument("--budget", type=int, default=4000, help="budget for the baseline")
+    parser.add_argument(
+        "--budget", type=int, default=1000,
+        help="budget for the baseline (default matches ctx: 1000)",
+    )
     parser.add_argument("--baseline", action="store_true", help="also score ctx's own default")
     args = parser.parse_args()
 
@@ -145,8 +174,11 @@ def main() -> int:
     if args.baseline:
         baseline(corpus, data["tasks"], args.budget)
 
-    hit = sum(1 for task in data["tasks"] if task["answer"].lower() in produced.lower())
-    print(f"\n{hit} of {len(data['tasks'])} answers present, recall {recall:.3f}")
+    hit = sum(
+        1 for task in data["tasks"]
+        if all(answer.lower() in produced.lower() for answer in task_answers(task))
+    )
+    print(f"\n{hit} of {len(data['tasks'])} tasks complete, recall {recall:.3f}")
     return 0
 
 

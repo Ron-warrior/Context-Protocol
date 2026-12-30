@@ -1,5 +1,9 @@
 # Attaching FreeLLMAPI — what it actually is, and what I got wrong
 
+> Trace appendix: this is the correction behind the "answered from one document"
+> case in [TRACE.md](TRACE.md). FreeLLMAPI is one of the benchmark corpora, not
+> part of the Context Protocol CLI.
+
 ## Correction first
 
 I said: *"I can't use FreeLLMAPI — it's a local router needing Docker and provider
@@ -105,7 +109,7 @@ where it listens.
 
 ## What I used it for meanwhile
 
-The `real-corpus` CI job checks out `server/src`, `shared` and `cli` from this repo
-(795 files, 784 source) and runs the bench against them. That is a real use of the
-repository — as the corpus the protocol was missing, not as an inference backend.
-See SCOREBOARD.md for the numbers it produced.
+The `real-corpus` CI job checks out `server/src`, `shared` and `cli` from
+freellmapi (795 files, 784 source) and runs the bench against them. That is a
+real use of the repository — as the corpus the protocol was missing, not as an
+inference backend. See SCOREBOARD.md for the numbers it produced.

@@ -102,7 +102,7 @@ Same document supplies the rest of the discipline: **compaction** (summarise, ke
 the decisions and the open bugs, drop raw tool output), **structured note-taking**
 (persist outside the context window; a `NOTES.md` is a memory system), and
 **sub-agents** (explore wide in a clean context, return 1–2k tokens). Persisting
-notes is rung 6 for exactly this reason.
+notes is rung 7 for exactly this reason.
 
 ### 4. The thing nobody sells: a stop rule
 
@@ -117,7 +117,7 @@ rule are free, and worth more than most of the software in this document.
 | --- | --- | --- | --- | --- |
 | **Ranked map under budget** (aider) | tree-sitter + PageRank over deps + token budget | Utility per token; no server; 1k tokens default | No doc/semantic understanding; unverified edges | **Best single idea. Adopted as rungs 2–3.** |
 | **Symbol-level retrieval** (Serena) | LSP symbols, referrers, atomic refactors | Precision; correctness of edits | Needs a local process; per-language servers; GPL | **Best idea you cannot install here. Adopted as rules 3–5.** |
-| **Just-in-time + notes** (Anthropic) | grep/glob/read, compaction, NOTES, subagents | Never stale; zero install; cheap | No global view; slower; wanders without stop rules | **The substrate. Adopted as rungs 0–1 and 6.** |
+| **Just-in-time + notes** (Anthropic) | grep/glob/read, compaction, NOTES, subagents | Never stale; zero install; cheap | No global view; slower; wanders without stop rules | **The substrate. Adopted as rungs 0–1 and 7.** |
 | **graphify** | AST + Leiden communities + static graph | Deterministic, free, explained, shareable, multimodal | Static, query-agnostic, `recall@10 0.497`, loses QA to supermemory | **Keep as the map layer, not the retrieval layer.** |
 | **Vector RAG / mem0 / supermemory** | embeddings over chunks | Recall of fuzzy facts (`0.149` / `0.048` @10) | Structure and exactness; chunk boundaries; staleness | **Worst fit for code. Skip.** |
 

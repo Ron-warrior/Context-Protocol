@@ -107,7 +107,7 @@ jobs:
           python3 /tmp/ctx-2.22.0.py --version
           echo "--- 2.22.0, applied to this repository ---"
           python3 /tmp/ctx-2.22.0.py next . --queries 100 --rare 1 --code-only
-          echo "--- 2.24.0, on the same repository ---"
+          echo "--- current ctx.py, on the same repository ---"
           python3 ctx.py next . --queries 100 --rare 1 --code-only
       # Measurement comes before installation on purpose. Twice now the install
       # step failed and took the benchmark down with it, which meant the run
@@ -126,6 +126,22 @@ jobs:
           python3 ctx.py ask "how does the ladder rank files" --budget 2000
           python3 ctx.py path refresh token
           python3 ctx.py selftest
+      - name: Score the task set (the scorer must not rot)
+        run: |
+          set -euo pipefail
+          # eval/score.py once raised KeyError on the multi-fact tasks while every
+          # CI job stayed green, because nothing ran it. A whole-corpus submission
+          # must score 1.000 and the ctx baseline must also run.
+          python3 - <<'PY' > /tmp/full-submission.json
+          import json
+          print(json.dumps({"files": [
+              "config/defaults.py", "docs/runbook.md", "service/auth.py",
+              "service/retry.py", "service/router.py", "service/storage.py",
+          ]}))
+          PY
+          python3 eval/score.py --submission /tmp/full-submission.json --baseline \
+            | tee /tmp/score.txt
+          grep -q "tasks complete, recall 1.000" /tmp/score.txt
       - name: The repository that has not started
         run: |
           set -uo pipefail

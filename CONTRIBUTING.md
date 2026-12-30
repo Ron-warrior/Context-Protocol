@@ -19,7 +19,9 @@ python3 ctx.py selftest
 ```
 
 `selftest` must exit 0. If you changed ranking, budgeting or output, add or
-adjust a case under `eval/` and note the before/after numbers in the description.
+adjust a case under `eval/`, run
+`python3 ctx.py bench eval/fixtures/ladder --queries eval/tasks.json --complete-floor 0.9`,
+and note the before/after numbers in the description.
 
 ## Style
 

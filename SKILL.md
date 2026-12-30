@@ -5,12 +5,13 @@ description: Use when reading a codebase, answering "how does X work", tracing a
 
 # Context Protocol
 
-A retrieval procedure for agents working in a codebase. Three ways to use it,
+A retrieval procedure for agents working in a codebase. Four ways to use it,
 in decreasing order of setup:
 
 1. **No install at all** — follow the ladder below with the tools you already have.
 2. **CLI** — `pipx install git+https://github.com/Ron-warrior/Context-Protocol`
 3. **Bench** — measure any policy on recall per 1k tokens before trusting it.
+4. **Prove it** — score the ranges you actually read on a fixed task set (Mode 4).
 
 ## Objective, in order
 
@@ -41,12 +42,13 @@ Climb one rung at a time. Do not skip to a lower rung you cannot justify.
    are about to read files to feel productive.
 1. **Map.** `grep -rl` / glob the question's keywords. Files, not contents.
 2. **Rank.** Definition hit > usage hit. Near what you are editing > far. Small >
-   large. Never enter `node_modules`, `dist`, `build`, `vendor`, `.git`.
+   large. Never enter `node_modules`, `dist`, `build`, `Pods`, `vendor`, `.git`,
+   lockfiles.
 3. **Outline.** Read declarations only (`grep -nE '^\s*(class|def|function|func|fn|interface|struct|impl|type)\s'`).
    Build a local map before reading a body.
-4. **Scope.** Read the enclosing function of the best hit, not a ±40 window. A block
-   that will not fit the budget is narrowed, never dropped — so widen only after a
-   narrow read missed.
+4. **Scope.** Read the enclosing block of the best hit, not a blind ±40 window. A
+   block that will not fit the budget is narrowed, never dropped — so widen only
+   after a narrow read missed.
 5. **Write.** One function or one section per write, not one 400-line file. Past ~120
    lines in a single write you will not re-read it, and the defects live exactly
    where you did not re-read.
@@ -82,7 +84,8 @@ ctx selftest                         # fixtures; exit 0 means it works
 `ctx query` emits, in this order: up to four enclosing blocks of the best-ranked
 file and three each for the next two, then every other ranked match until 85% of
 the budget is spent, then a signature map of every ranked file, then one hop of
-imports, then call sites of what it found. Blocks before maps, because an outline
+imports, then call sites of what it found, then a two-hop outline if the budget
+is still mostly unspent. Blocks before maps, because an outline
 tells you a name exists while a body answers the question. A block that does not
 fit the remaining room is narrowed to a smaller window around the same hit rather
 than dropped, so the last few hundred tokens still buy coverage instead of nothing.
@@ -111,8 +114,8 @@ python3 eval/compare_graphify.py <repo> <graph.json>     # head-to-head
 ```
 
 Recall per 1k tokens, at several budgets, with each ranking claim switchable off
-so it can lose. Current numbers on a 795-file corpus and the failures behind them
-are in `TRACE.md` and `SCOREBOARD.md`.
+so it can lose. Current numbers on the freellmapi corpus and the failures behind
+them are in `TRACE.md` and `SCOREBOARD.md`.
 
 ## Mode 4 — prove it (read this first if you skip steps)
 
@@ -156,9 +159,9 @@ Lines are 1-based and inclusive. The scorer checks the hand-written answers in
 `eval/tasks.json` against your text and reports recall, tokens and recall per
 1k, then does the same for `ctx` itself so the comparison is not a feeling.
 
-**Do not tune to the tasks.** Ten questions over six files is a smoke test for
-method, not a benchmark of a corpus. If you find yourself reading `tasks.json`
-before `service/auth.py`, you have inverted the exercise.
+**Do not tune to the tasks.** Fourteen questions over six files is a smoke test
+for method, not a benchmark of a corpus. If you find yourself reading
+`tasks.json` before `service/auth.py`, you have inverted the exercise.
 
 ## Rules that are not negotiable
 

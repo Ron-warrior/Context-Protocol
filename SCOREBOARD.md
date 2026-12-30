@@ -22,7 +22,7 @@ ctx bench .                          # recall, tokens and ms, four policies at o
 ctx bench . --budget 2000            # a tighter budget
 ctx bench . --sweep 1000,2000,4000   # recall per budget, and the knee
 ctx bench . --ablate                 # what each phase costs in recall and tokens
-ctx bench . --queries tasks.json     # your own questions, with known answers
+ctx bench . --queries eval/tasks.json # your own questions, with known answers
 ctx selftest                         # fixtures; exit 0 means it works
 ```
 

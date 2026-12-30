@@ -15,7 +15,11 @@ first, tokens second, and time third.
 Commands
     ctx map <path>                        file map with line counts
     ctx query <path> "<question>"         intelligence-first context, budgeted
+    ctx ask "<question>" [path]           query with the path defaulting to .
+    ctx path <a> <b> [path]               files mentioning both symbols
     ctx bench <path>                      recall / tokens / ms per policy
+    ctx next <path>                       the misses, resolved to file:line
+    ctx plan                              the ladder as a checklist
     ctx selftest                          fixtures; exit 0 means it works
 """
 

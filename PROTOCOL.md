@@ -1,8 +1,8 @@
 # Protocol — the long form
 
-README.md is the version that is always loaded and must stay under ~100 lines.
-This is the same protocol with the decision table, the budgets, the memory schema
-and the anti-patterns.
+README.md is the short version and must stay under ~100 lines; SKILL.md is the
+agent-facing entry point that carries the same ladder. This is the long form with
+the decision table, the budgets, the memory schema and the anti-patterns.
 
 ## Decision table
 
@@ -111,14 +111,14 @@ Bad: read `Settings.swift`, then `AvatarView.swift`, then `ProfileStore.swift`,
 then the whole networking layer. ~25k tokens, no answer, context now polluted.
 
 Protocol: grep `avatar` → 6 files; rank by definition-hit → `ProfileStore` (declares
-`avatarURL`) first; outline it (12 declarations, 150 tokens); window ±10 lines
-around `avatarURL` (250 tokens); see it is cached and never invalidated on
+`avatarURL`) first; outline it (12 declarations, 150 tokens); read the enclosing
+block around `avatarURL` (250 tokens); see it is cached and never invalidated on
 `profileUpdated`; grep `profileUpdated` → 3 callers, one of which forgets to
 refresh. ~900 tokens, answer found, and the fix has its caller list already.
 
 ## Promotion rule
 
-A rule moves into README.md only if all three hold:
+A rule moves into README.md (and SKILL.md) only if all three hold:
 
 1. It fixes a failure that actually occurred, described in one line.
 2. It is checkable — an agent can tell, mid-task, whether it is following it.
