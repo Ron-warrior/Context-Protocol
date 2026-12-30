@@ -10,7 +10,7 @@ measures whether the answer arrived. Evidence in [FINDINGS.md](FINDINGS.md), the
 trace in [TRACE.md](TRACE.md), the numbers in [SCOREBOARD.md](SCOREBOARD.md).
 Objective, in order: intelligence, then token efficiency subject to it, then speed.
 
-Version: 3.4.0 — intelligence first, then tokens, then speed
+Version: 3.5.0 — intelligence first, then tokens, then speed
 
 ## Quick start
 
@@ -27,10 +27,11 @@ ctx query . "auth refresh" --explain   # why each file ranked
 ctx path User Store                    # files mentioning both
 ctx map .                              # file map with line counts
 ctx plan                               # the ladder as a checklist, no install
-ctx selftest                           # 80 fixture checks; exit 0 means it works
+ctx selftest                           # 87 fixture checks; exit 0 means it works
 ```
 
-More: `ctx bench . --queries 100` (recall, complete, tokens, ms), `--sweep 1000,2000,4000`,
+More: `ctx bench . --queries 100` (recall, complete, tokens, ms), `--mix mixed` (half
+identifier lookups, half questions built from docstrings and comments), `--sweep 1000,2000,4000`,
 `--ablate`, `--queries eval/tasks.json --complete-floor 0.9`, `ctx next . --queries 100`
 (misses to `file:line`). `ctx query`/`ctx ask` read `.ctxrc` (`budget=`, `expand=off`); `.gitignore` is honoured.
 
@@ -82,7 +83,7 @@ work it was not derived from. A version bumps only when a trace justifies it (PR
 ## Tests
 
 ```bash
-python3 ctx.py selftest                                  # 73 fixture checks, no install
+python3 ctx.py selftest                                  # 87 fixture checks, no install
 python3 ctx.py bench eval/fixtures/ladder --queries eval/tasks.json --complete-floor 0.9
 python3 eval/score.py --submission mine.json --baseline  # score what a model actually read
 ```

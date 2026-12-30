@@ -74,7 +74,7 @@ DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.4.0"
+__version__ = "3.5.0"
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -91,6 +91,16 @@ DEF_RE = re.compile(
     r"|const|record|module|namespace|object)\s+([A-Za-z_$][\w$]*)"
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+# A declaration, for the description questions. Only the forms whose name is on
+# the same line as the keyword; that is where a comment can point at one symbol.
+DECL_RE = re.compile(
+    r"^\s*(?:pub\s+)?(?:async\s+)?"
+    r"(?:def|fn|func|function|class|struct|enum|interface|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+# One line of a comment, in the comment styles this tool reads.
+COMMENT_RE = re.compile(r"^\s*(?:#|//|/\*|\*)\s*(.*)$")
 # TypeScript and modern JS declare most functions as `const name = ...`, which
 # DEF_RE does not see. Without this, enclosing blocks and call-site expansion
 # skip the dominant form in the corpus we test against.
@@ -1129,6 +1139,117 @@ def auto_queries(
     return [{"question": ident, "needles": [ident]} for ident in candidates[:count]]
 
 
+def docstring_of(lines: list[str], start: int) -> list[str]:
+    """The opening lines of a Python docstring that begins at `start`, or [].
+
+    A docstring is where most code says what a declaration is for, so it is the
+    most honest source of a description question. Only the first 12 lines are
+    read: the point is the summary sentence, not the whole contract.
+    """
+    if start >= len(lines):
+        return []
+    first = lines[start].strip()
+    quote = first[:3]
+    if quote not in ('"""', "'''"):
+        return []
+    rest = first[3:]
+    if quote in rest:
+        summary = rest.split(quote, 1)[0].strip()
+        return [summary] if summary else []
+    parts = [rest]
+    for line in lines[start + 1:start + 13]:
+        if quote in line:
+            parts.append(line.split(quote, 1)[0])
+            break
+        parts.append(line)
+    text = " ".join(part.strip() for part in parts).strip()
+    return [text] if text else []
+
+
+def describe_queries(
+    files: list[Source], count: int, seed: int = 0, rare: int = 2,
+    code_only: bool = False,
+) -> list[dict]:
+    """Questions asked in prose: the comment above a declaration, answered by it.
+
+    A lookup benchmark asks for an identifier that appears in the question, so
+    the retrieval ladder never has to read meaning. These questions name no part
+    of the symbol: the comment says what the thing does, and the answer is the
+    declaration it sits on. `needles` stays the symbol, so the existing scorer
+    grades them without a second definition of success.
+
+    The symbol must be rare enough to be a fact (`rare`), and the comment must
+    carry at least four real words, or the question is a keyword in disguise.
+    """
+    where: dict[str, set[str]] = {}
+    for source in files:
+        for ident in set(IDENT_RE.findall(source.text)):
+            where.setdefault(ident, set()).add(source.path)
+
+    found: dict[str, dict] = {}
+    for source in files:
+        if code_only and Path(source.path).suffix.lower() in PROSE_EXT:
+            continue
+        lines = source.lines
+        for index, line in enumerate(lines):
+            match = DECL_RE.match(line)
+            if not match:
+                continue
+            name = match.group(1)
+            if len(name) < 4 or name.lower() in STOPWORDS:
+                continue
+            if len(where.get(name, ())) > rare:
+                continue
+            comment: list[str] = []
+            above = index - 1
+            while above >= 0:
+                part = COMMENT_RE.match(lines[above].strip())
+                if not part:
+                    break
+                comment.insert(0, part.group(1).strip())
+                above -= 1
+            if not comment and index + 1 < len(lines):
+                comment = docstring_of(lines, index + 1)
+            if not comment:
+                continue
+            prose = " ".join(comment).strip()
+            if name.lower() in prose.lower():
+                # The description names the symbol, so the question would be a
+                # lookup wearing prose. Skip it rather than measure the wrong thing.
+                continue
+            words = [
+                word for word in re.findall(r"[A-Za-z]{3,}", prose)
+                if word.lower() not in STOPWORDS
+            ]
+            if len(words) < 4:
+                continue
+            found.setdefault(name, {"question": prose, "needles": [name]})
+    ordered = sorted(found.values(), key=lambda item: item["needles"][0])
+    random.Random(seed).shuffle(ordered)
+    return ordered[:count]
+
+
+def mixed_queries(
+    files: list[Source], count: int, seed: int = 0, rare: int = 2,
+    code_only: bool = False,
+) -> list[dict]:
+    """Half identifier lookups, half description questions, alternating.
+
+    Two query kinds in one run, because a benchmark made of one kind measures
+    one kind of reading. The identifier half keeps the old numbers comparable;
+    the description half says whether ranking reads meaning or only names.
+    """
+    lookups = auto_queries(files, count, seed, rare, code_only=code_only)
+    described = describe_queries(files, count, seed, rare, code_only=code_only)
+    out: list[dict] = []
+    for i in range(count):
+        if i < len(lookups):
+            out.append(lookups[i])
+        if i < len(described):
+            out.append(described[i])
+    return out[:count]
+
+
 def load_rc(root: Path) -> dict[str, str]:
     """`.ctxrc` in the scan root: key=value, one per line, # comments.
 
@@ -1374,13 +1495,13 @@ def queries_for(args, files: list[Source]) -> list[dict]:
     """`--queries 100` generates; `--queries tasks.json` reads the file."""
     raw = str(getattr(args, "queries", "25"))
     if raw.isdigit():
-        return auto_queries(
-            files,
-            int(raw),
-            args.seed,
-            getattr(args, "rare", 2),
-            code_only=getattr(args, "code_only", False),
-        )
+        count = int(raw)
+        seed = args.seed
+        rare = getattr(args, "rare", 2)
+        code_only = getattr(args, "code_only", False)
+        if getattr(args, "mix", "ident") == "mixed":
+            return mixed_queries(files, count, seed, rare, code_only=code_only)
+        return auto_queries(files, count, seed, rare, code_only=code_only)
     return queries_from_file(Path(raw))
 
 
@@ -2236,6 +2357,53 @@ def cmd_selftest(_args) -> int:
                 f"lockfiles must be skipped, real json kept: {lock_paths}"
         checks += 1
 
+        # 3.5.0 — issue #1 item 4: a benchmark of identifier lookups tests one
+        # kind of reading. A description question names no part of the symbol.
+        prose = [
+            Source(
+                "door.py",
+                "# Close the heavy door when the room is empty and dark\n"
+                "# so the heat stays inside overnight\n"
+                "def shut_gate():\n    return 1\n",
+            ),
+            Source("elsewhere.py", "def unrelated_helper():\n    return 2\n"),
+        ]
+        described = describe_queries(prose, 5)
+        assert len(described) == 1, f"one described symbol expected: {described}"
+        assert described[0]["needles"] == ["shut_gate"], \
+            "the answer to a description question is the declaration it describes"
+        assert "door" in described[0]["question"].lower(), \
+            "the question must be the comment's own words"
+        assert "shut_gate" not in described[0]["question"], \
+            "a description question must not name the symbol it asks for"
+        checks += 4
+
+        described_doc = describe_queries(
+            [Source(
+                "lamp.py",
+                "def dim_light():\n"
+                '    """Lower the brightness when the room is empty at night."""\n'
+                "    return 1\n",
+            )],
+            3,
+        )
+        assert described_doc and described_doc[0]["needles"] == ["dim_light"], \
+            "a docstring is a description of its own declaration"
+        checks += 1
+
+        class _MixArgs:
+            queries = "4"
+            seed = 0
+            rare = 2
+            code_only = False
+            mix = "mixed"
+
+        both = queries_for(_MixArgs(), prose)
+        assert any(q["needles"] == ["shut_gate"] for q in both), \
+            "mixed mode must ask the description question"
+        assert len(both) == 4, f"mixed mode must respect the count: {both}"
+        checks += 2
+
     print(f"PASS: {checks} checks")
     return 0
 
@@ -2316,6 +2484,11 @@ def main(argv: list[str] | None = None) -> int:
         help="choose needles from code files only, skipping prose (README, .txt)",
     )
     p_bench.add_argument(
+        "--mix", choices=("ident", "mixed"), default="ident",
+        help="ident: generated identifier lookups; mixed: half lookups, half "
+             "questions built from the comment above a declaration",
+    )
+    p_bench.add_argument(
         "--floor", type=float, default=None,
         help="exit 1 when intelligence recall falls below this; makes the bench a "
              "regression test CI can enforce, and a failure the only report that "
@@ -2350,6 +2523,11 @@ def main(argv: list[str] | None = None) -> int:
     p_next.add_argument(
         "--code-only", action="store_true",
         help="choose needles from code files only, skipping prose (README, .txt)",
+    )
+    p_next.add_argument(
+        "--mix", choices=("ident", "mixed"), default="ident",
+        help="ident: generated identifier lookups; mixed: half lookups, half "
+             "questions built from the comment above a declaration",
     )
     p_next.add_argument(
         "--phases", default=None,

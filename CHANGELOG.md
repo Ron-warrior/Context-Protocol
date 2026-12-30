@@ -56,6 +56,13 @@ tool. What that means concretely:
   else. Dependency lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`,
   `uv.lock`, `go.sum`, `*.lock`) are no longer loaded as source; `.json` files
   that are not lockfiles still load.
+- **3.5.0 — meaning is measured.** Issue #1 item 4: every generated question was
+  an identifier lookup, so the bench could only see whether the ladder matched
+  the name it was given. `ctx bench --mix mixed` (and `ctx next --mix mixed`)
+  now alternates lookups with description questions: the comment above a
+  declaration becomes the question, the declaration's name stays the answer.
+  Each half is scored by the same `needles` test. The default stays `ident`, so
+  existing numbers and CI floors are unchanged.
 
 ## 2.x — measurement
 
