@@ -63,6 +63,20 @@ tool. What that means concretely:
   declaration becomes the question, the declaration's name stays the answer.
   Each half is scored by the same `needles` test. The default stays `ident`, so
   existing numbers and CI floors are unchanged.
+- **3.5.1 — the audit fixes.** Issue #1 item 4 now measures meaning: description
+  and task-file questions search the question prose, and `needles` only grades
+  the answer (`--mix mixed` recall drops because it is no longer a second name
+  lookup). `bench --json` no longer crashes and emits one JSON document with
+  `complete`; `--sweep` rejects flags it cannot apply; `--budget` must be
+  positive; `--queries` files fail cleanly and keep scalar needles whole;
+  `bench`'s lean row honours `--phases`; relative and extension imports resolve
+  inside their own directory without false same-stem edges; `.gitignore` globs,
+  negations, nested files and Windows paths follow git; `pnpm-lock.yaml` and
+  NUL-bearing files are skipped; block bounds keep the real enclosing
+  declaration, including an opening brace on its own line; lean's map share
+  stays within 40%; map dedupe keeps every ranked file; `diagnose`/`next` match
+  needles case-insensitively; `tokens("")` is 0; `selftest` refuses to run under
+  `python -O`; 144 checks.
 
 ## 2.x — measurement
 

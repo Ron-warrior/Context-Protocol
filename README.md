@@ -10,7 +10,7 @@ measures whether the answer arrived. Evidence in [FINDINGS.md](FINDINGS.md), the
 trace in [TRACE.md](TRACE.md), the numbers in [SCOREBOARD.md](SCOREBOARD.md).
 Objective, in order: intelligence, then token efficiency subject to it, then speed.
 
-Version: 3.5.0 — intelligence first, then tokens, then speed
+Version: 3.5.1 — intelligence first, then tokens, then speed
 
 ## Quick start
 
@@ -27,11 +27,11 @@ ctx query . "auth refresh" --explain   # why each file ranked
 ctx path User Store                    # files mentioning both
 ctx map .                              # file map with line counts
 ctx plan                               # the ladder as a checklist, no install
-ctx selftest                           # 87 fixture checks; exit 0 means it works
+ctx selftest                           # 144 fixture checks; exit 0 means it works
 ```
 
 More: `ctx bench . --queries 100` (recall, complete, tokens, ms), `--mix mixed` (half
-identifier lookups, half questions built from docstrings and comments), `--sweep 1000,2000,4000`,
+identifier lookups, half comment/docstring questions searched as prose), `--sweep 1000,2000,4000`,
 `--ablate`, `--queries eval/tasks.json --complete-floor 0.9`, `ctx next . --queries 100`
 (misses to `file:line`). `ctx query`/`ctx ask` read `.ctxrc` (`budget=`, `expand=off`); `.gitignore` is honoured.
 
@@ -58,12 +58,10 @@ One rung at a time; never start below the rung you can justify.
 6. **Verify.** (a) Read back — the last operation on the region you edited must be a read, usually the diff, not the whole file. (b) Sweep every caller of every symbol you changed. (c) Run it — reading a line does not execute it.
 7. **Persist.** Write what you learned into the repo, not just the chat.
 
-Nothing to rank yet? Rungs 0, 5, 6 and 7 apply; 1–4 need something to rank. Write
-the frame, the acceptance check and a `.ctxrc` first — `ctx plan` needs no files.
+Nothing to rank yet? Rungs 0, 5, 6 and 7 apply; 1–4 need something to rank. Write the frame, the acceptance check and a `.ctxrc` first — `ctx plan` needs no files.
 
-**Stop rules.** ~1,000 tokens of retrieval per question is the measured knee on two
-corpora; past it, change the question or strategy, not the file count. Two misses mean
-change rung. Ambiguity is an answer: name the candidates and why you picked one.
+**Stop rules.** ~1,000 tokens of retrieval per question is the measured knee on two corpora; past it,
+change the question or strategy, not the file count. Two misses mean change rung. Ambiguity is an answer: name the candidates and why you picked one.
 
 ## Hard rules
 
@@ -83,7 +81,7 @@ work it was not derived from. A version bumps only when a trace justifies it (PR
 ## Tests
 
 ```bash
-python3 ctx.py selftest                                  # 87 fixture checks, no install
+python3 ctx.py selftest                                  # 144 fixture checks, no install
 python3 ctx.py bench eval/fixtures/ladder --queries eval/tasks.json --complete-floor 0.9
 python3 eval/score.py --submission mine.json --baseline  # score what a model actually read
 ```

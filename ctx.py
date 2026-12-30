@@ -27,16 +27,20 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import io
 import json
 import math
+import posixpath
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 SKIP_DIRS = {
     ".git", "node_modules", "venv", ".venv", "dist", "build", "__pycache__",
@@ -49,7 +53,7 @@ SKIP_DIRS = {
 # like; the JSON ones need their names because `.json` is otherwise source.
 LOCK_FILES = {
     "package-lock.json", "npm-shrinkwrap.json", "composer.lock", "gradle.lockfile",
-    "go.sum", "flake.lock",
+    "go.sum", "flake.lock", "pnpm-lock.yaml", "shrinkwrap.yaml",
 }
 
 TEXT_EXT = {
@@ -74,7 +78,25 @@ DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.5.0"
+__version__ = "3.5.1"
+
+# Language keywords are not facts a codebase lookup should ask about. Kept apart
+# from STOPWORDS so natural-language queries keep words like "try" or "new".
+CODE_KEYWORDS = {
+    "def", "fn", "func", "function", "class", "struct", "enum", "interface",
+    "trait", "impl", "const", "let", "var", "async", "await", "yield", "return",
+    "import", "from", "export", "public", "private", "protected", "static",
+    "final", "abstract", "override", "internal", "void", "int", "float",
+    "double", "bool", "boolean", "string", "number", "object", "array", "true",
+    "false", "null", "none", "nil", "undefined", "this", "self", "super", "new",
+    "if", "else", "elif", "for", "while", "try", "except", "catch", "finally",
+    "throw", "raise", "pass", "break", "continue", "switch", "case", "default",
+    "with", "as", "is", "in", "of", "and", "or", "not", "lambda", "package",
+    "module", "namespace", "type", "extends", "implements", "instanceof",
+    "typeof", "delete", "require", "exports", "use", "using", "pub", "mod",
+    "crate", "where", "match", "loop", "defer", "range", "chan", "map", "go",
+    "mut", "ref", "move", "dyn", "unsafe", "extern",
+}
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -91,6 +113,16 @@ DEF_RE = re.compile(
     r"|const|record|module|namespace|object)\s+([A-Za-z_$][\w$]*)"
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+# Query tokens keep 2-character identifiers (`db`, `id`) and non-ASCII words;
+# IDENT_RE stays 3+ ASCII for corpus identifier generation and symbols.
+TOKEN_RE = re.compile(r"[^\W\d]\w*", re.UNICODE)
+# Standalone 2-letter function words are noise in prose questions. They are not
+# in STOPWORDS because 2-letter *parts* of real identifiers (`is_valid`,
+# `by_ident`) must keep matching as before.
+SHORT_STOPWORDS = {
+    "is", "in", "of", "to", "on", "by", "or", "as", "be", "it", "if", "do",
+    "at", "an", "we", "me", "my", "no", "so", "up", "us", "am",
+}
 
 # A declaration, for the description questions. Only the forms whose name is on
 # the same line as the keyword; that is where a comment can point at one symbol.
@@ -115,9 +147,17 @@ def declaration_name(line: str) -> str | None:
 
 SPLIT_RE = re.compile(r"[_\W]+|(?<=[a-z])(?=[A-Z])")
 IMPORT_RES = (
-    re.compile(r"^\s*import\s+([\w.]+)", re.MULTILINE),
+    # Python/Java import lists (`import alpha, beta`, `import com.foo.Bar;`).
+    # The trailing lookahead excludes JS `import foo from './a'`: the old
+    # pattern captured the local binding `foo` as if it were an imported path.
+    re.compile(
+        r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s*[A-Za-z_][\w.]*(?:\s+as\s+\w+)?)*)"
+        r"\s*(?:[;#]|$)",
+        re.MULTILINE,
+    ),
     re.compile(r"^\s*from\s+([\w.]+)\s+import", re.MULTILINE),
     re.compile(r"""^\s*import\s+[^'"]*?from\s+['"]([^'"]+)['"]""", re.MULTILINE),
+    re.compile(r"""^\s*import\s+['"]([^'"]+)['"]""", re.MULTILINE),
     re.compile(r"""require\(\s*['"]([^'"]+)['"]\s*\)"""),
     re.compile(r"^\s*using\s+([\w.]+)", re.MULTILINE),
     re.compile(r"^\s*use\s+([\w:]+)", re.MULTILINE),
@@ -150,7 +190,7 @@ class Source:
 
 
 def tokens(text: str) -> int:
-    return max(1, len(text) // 4)
+    return 0 if not text else max(1, len(text) // 4)
 
 
 def split_identifier(token: str) -> list[str]:
@@ -172,70 +212,232 @@ def stem(word: str) -> str:
 
 def words_of(question: str) -> list[str]:
     found: list[str] = []
-    for token in IDENT_RE.findall(question):
-        for part in split_identifier(token):
-            if len(part) > 1 and part not in STOPWORDS:
-                for form in (part, stem(part)):
-                    if form and form not in found:
-                        found.append(form)
+    for token in TOKEN_RE.findall(question):
+        parts = split_identifier(token)
+        for part in parts:
+            if len(part) <= 1 or part in STOPWORDS:
+                continue
+            if len(parts) == 1 and part in SHORT_STOPWORDS:
+                continue
+            for form in (part, stem(part)):
+                if form and form not in STOPWORDS and form not in found:
+                    found.append(form)
     return found
 
 
-def ignore_patterns(root: Path) -> list[str]:
-    """Directory names, file names and *.ext patterns from the project's .gitignore.
+def _gitignore_glob(pattern: str) -> str:
+    """Translate one .gitignore glob to a regular expression body."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                # **/ at start or after / matches zero or more directories.
+                if (i == 0 or pattern[i - 1] == "/") and i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                    continue
+                if i + 2 == n and i > 0 and pattern[i - 1] == "/":
+                    out.append(".*")
+                    i += 2
+                    continue
+                out.append("[^/]*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and pattern[j] in "!^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                stuff = pattern[i + 1:j]
+                if stuff.startswith(("!", "^")):
+                    stuff = "^" + stuff[1:]
+                out.append("[" + stuff + "]")
+                i = j + 1
+        elif c == "\\" and i + 1 < n:
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
 
-    Simple on purpose: no negation, no globstar. A wrong include costs tokens; a
-    wrong exclude costs the answer, so only patterns that are unambiguous here are
-    honoured.
+
+@lru_cache(maxsize=None)
+def _compile_ignore_pattern(pattern: str):
+    p = pattern
+    if not p:
+        return None
+    negated = False
+    if p.startswith("!"):
+        negated = True
+        p = p[1:]
+    if not p:
+        return None
+    dir_only = p.endswith("/")
+    if dir_only:
+        p = p[:-1]
+    if not p:
+        return None
+    anchored = p.startswith("/") or "/" in p
+    if p.startswith("/"):
+        p = p[1:]
+    if not p:
+        return None
+    try:
+        regex = re.compile(_gitignore_glob(p))
+    except re.error:
+        regex = re.compile(re.escape(p))
+    return negated, dir_only, anchored, regex
+
+
+def _clean_ignore_line(raw: str) -> str | None:
+    """Strip unescaped trailing spaces; drop blanks and column-0 comments.
+
+    Git treats a tab or a leading space as part of the pattern, so only a
+    line that starts with `#` at column 0 is a comment, and only spaces (not
+    tabs) are trailing whitespace.
     """
-    path = root / ".gitignore"
+    line = raw
+    while line.endswith(" ") and not line.endswith("\\ "):
+        line = line[:-1]
+    if not line or line.startswith("#"):
+        return None
+    return line
+
+
+def _patterns_from_file(path: Path) -> list[str]:
     if not path.is_file():
         return []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return []
-    patterns: list[str] = []
-    for line in lines:
-        text = line.strip()
-        if not text or text.startswith("#") or text.startswith("!"):
-            continue
-        patterns.append(text.rstrip("/"))
-    return patterns
+    out: list[str] = []
+    for raw in lines:
+        line = _clean_ignore_line(raw)
+        if line:
+            out.append(line)
+    return out
+
+
+def ignore_patterns(root: Path) -> list[str]:
+    """The ordered .gitignore rules in the scan root, comments and blanks removed.
+
+    Pattern syntax follows git: `!` negates an earlier match, a leading or inner
+    `/` anchors the match to the .gitignore's directory, a trailing `/` applies
+    only to directories, and `*`, `?`, `[...]` and `**` are honoured. A wrong
+    include costs tokens; a wrong exclude costs the answer, so the matching is
+    pinned against git's own rules rather than approximated.
+    """
+    return _patterns_from_file(root / ".gitignore")
+
+
+def _is_ignored_scoped(rel: Path, scopes) -> bool:
+    parts = [p for p in rel.as_posix().split("/") if p and p != "."]
+    if not parts:
+        return False
+
+    def state(prefix_parts: list[str], is_dir: bool) -> bool:
+        result = False
+        rel_text = "/".join(prefix_parts)
+        basename = prefix_parts[-1]
+        for base, rules in scopes:
+            if base:
+                prefix = base + "/"
+                if not rel_text.startswith(prefix):
+                    continue
+                sub = rel_text[len(prefix):]
+            else:
+                sub = rel_text
+            for negated, dir_only, anchored, regex in rules:
+                if dir_only and not is_dir:
+                    continue
+                target = sub if anchored else basename
+                if regex.fullmatch(target):
+                    result = not negated
+        return result
+
+    for i in range(1, len(parts)):
+        if state(parts[:i], True):
+            return True
+    return state(parts, False)
 
 
 def is_ignored(rel: Path, patterns: list[str]) -> bool:
-    if not patterns:
+    rules = [r for r in (_compile_ignore_pattern(p) for p in patterns) if r]
+    if not rules:
         return False
-    parts = rel.parts
-    name = rel.name
-    text = str(rel)
-    for pattern in patterns:
-        anchored = pattern.startswith("/")
-        stripped = pattern.lstrip("/")
-        if not stripped:
-            continue
-        if anchored:
-            # `.gitignore` reads `/build` as "the root", but the old code tested
-            # `str(rel).startswith("/build")`, which no relative path ever matches.
-            # Every anchored pattern in every .gitignore was silently a no-op.
-            if text == stripped or text.startswith(stripped + "/"):
-                return True
-            continue
-        if "/" in stripped:
-            if text.startswith(stripped) or ("/" + stripped) in text:
-                return True
-            continue
-        if stripped in parts or stripped == name:
+    return _is_ignored_scoped(rel, [("", rules)])
+
+
+def is_ignored_tree(
+    root: Path, rel: Path, patterns: list[str], cache: dict[str, list]
+) -> bool:
+    """Apply the root .gitignore and every nested .gitignore above `rel`."""
+    parts = [p for p in rel.as_posix().split("/") if p and p != "."]
+    if not parts:
+        return False
+    root_rules = [r for r in (_compile_ignore_pattern(p) for p in patterns) if r]
+
+    def scopes_for(container_parts: list[str]):
+        scopes = [("", root_rules)] if root_rules else []
+        for i in range(1, len(container_parts) + 1):
+            base_parts = container_parts[:i]
+            base = "/".join(base_parts)
+            if base not in cache:
+                nested = _patterns_from_file(root.joinpath(*base_parts, ".gitignore"))
+                cache[base] = [
+                    r for r in (_compile_ignore_pattern(p) for p in nested) if r
+                ]
+            if cache[base]:
+                scopes.append((base, cache[base]))
+        return scopes
+
+    def state(prefix_parts: list[str], is_dir: bool) -> bool:
+        result = False
+        rel_text = "/".join(prefix_parts)
+        basename = prefix_parts[-1]
+        for base, rules in scopes_for(prefix_parts[:-1]):
+            if base:
+                prefix = base + "/"
+                if not rel_text.startswith(prefix):
+                    continue
+                sub = rel_text[len(prefix):]
+            else:
+                sub = rel_text
+            for negated, dir_only, anchored, regex in rules:
+                if dir_only and not is_dir:
+                    continue
+                target = sub if anchored else basename
+                if regex.fullmatch(target):
+                    result = not negated
+        return result
+
+    for i in range(1, len(parts)):
+        if state(parts[:i], True):
             return True
-        if stripped.startswith("*.") and name.endswith(stripped[1:]):
-            return True
-    return False
+    return state(parts, False)
 
 
 def load(root: Path) -> list[Source]:
     files: list[Source] = []
     ignores = ignore_patterns(root)
+    ignore_cache: dict[str, list] = {}
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
@@ -248,7 +450,7 @@ def load(root: Path) -> list[Source]:
             for part in rel.parts[:-1]
         ):
             continue
-        if is_ignored(rel, ignores):
+        if is_ignored_tree(root, rel, ignores, ignore_cache):
             continue
         if path.name in LOCK_FILES or path.suffix.lower() == ".lock":
             continue
@@ -260,7 +462,7 @@ def load(root: Path) -> list[Source]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if not text.strip():
+        if not text.strip() or "\x00" in text:
             continue
         symbols: set[str] = set()
         identifiers: set[str] = set()
@@ -284,6 +486,9 @@ def stem_index(files: list[Source]) -> dict[str, str]:
     index: dict[str, str] = {}
     for source in files:
         index.setdefault(source.path.lower(), source.path)
+        suffix = Path(source.path).suffix
+        if suffix:
+            index.setdefault(source.path[: -len(suffix)].lower(), source.path)
         index.setdefault(Path(source.path).stem.lower(), source.path)
     return index
 
@@ -308,6 +513,67 @@ def ref_stem(ref: str) -> str:
     return Path(ref.rstrip("/")).stem.lower()
 
 
+def _external_ref(ref: str) -> bool:
+    """URLs, protocol-relative URLs and anchors are not local files."""
+    ref = ref.strip()
+    return (
+        not ref
+        or ref.startswith(("#", "//"))
+        or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", ref) is not None
+    )
+
+
+def _resolve_ref(ref: str, source_path: str, index: dict[str, str]) -> str | None:
+    """Resolve one reference: exact path (relative to the source), then stem."""
+    ref = ref.strip()
+    if _external_ref(ref):
+        return None
+    clean = ref.split("?", 1)[0].split("#", 1)[0].strip()
+    if not clean:
+        return None
+    posix = clean.replace("\\", "/")
+    base = posixpath.dirname(source_path.replace("\\", "/"))
+    explicit = posix.startswith(("./", "../", "/"))
+    candidates: list[str] = []
+    if posix.startswith("/"):
+        candidates.append(posixpath.normpath(posix.lstrip("/")))
+    elif explicit:
+        candidates.append(posixpath.normpath(posixpath.join(base, posix)))
+    else:
+        if base:
+            candidates.append(posixpath.normpath(posixpath.join(base, posix)))
+        candidates.append(posixpath.normpath(posix))
+    for candidate in candidates:
+        if candidate in ("", "."):
+            continue
+        target = index.get(candidate.lower())
+        if target:
+            return target
+    # A relative or extension-bearing path that did not resolve where it points
+    # must not fall back to an unrelated same-stem file elsewhere in the corpus.
+    if explicit or Path(posix).suffix.lower() in TEXT_EXT:
+        return None
+    tail = re.split(r"[.:/\\]", posix.rstrip("/"))[-1]
+    stems: list[str] = []
+    if "/" in posix or posix.startswith("."):
+        stems.append(ref_stem(clean))
+        if tail:
+            stems.append(Path(tail).stem.lower())
+    elif Path(posix).suffix.lower() in TEXT_EXT:
+        stems.append(Path(posix).stem.lower())
+        if tail:
+            stems.append(Path(tail).stem.lower())
+    else:
+        if tail:
+            stems.append(Path(tail).stem.lower())
+        stems.append(ref_stem(clean))
+    for candidate in stems:
+        target = index.get(candidate)
+        if target:
+            return target
+    return None
+
+
 def related(source: Source, index: dict[str, str]) -> list[str]:
     """Files this one imports, one hop. Outlines only, so this is cheap.
 
@@ -319,27 +585,42 @@ def related(source: Source, index: dict[str, str]) -> list[str]:
     nothing for it. A reference also has to keep its directory: `src="a/core.js"`
     and `src="b/core.js"` are different files sharing a stem, and a stem-only
     index silently picks the first. Exact paths are tried first, stems second.
+    Relative references resolve against the referencing file's directory, and
+    external URLs are not local files.
     """
     found: list[str] = []
+
+    def add(ref: str) -> None:
+        target = _resolve_ref(ref, source.path, index)
+        if target and target != source.path and target not in found:
+            found.append(target)
+
     if Path(source.path).suffix.lower() in DECLARATIVE_EXT:
         refs: list[str] = []
         for pattern in REF_RES:
             refs.extend(pattern.findall(source.text))
         for ref in refs:
-            clean = ref.strip().split("?", 1)[0].split("#", 1)[0]
-            candidates = [clean, ref_stem(clean)]
-            for candidate in candidates:
-                target = index.get(candidate.lower())
-                if target and target != source.path and target not in found:
-                    found.append(target)
-                    break
+            add(ref)
         return found
-    for pattern in IMPORT_RES:
+    for position, pattern in enumerate(IMPORT_RES):
         for ref in pattern.findall(source.text):
-            tail = re.split(r"[.:/\\]", ref.rstrip("/"))[-1]
-            target = index.get(Path(tail).stem.lower())
-            if target and target != source.path and target not in found:
-                found.append(target)
+            if position == 0:
+                for piece in ref.split(","):
+                    add(re.sub(r"\s+as\s+\w+$", "", piece.strip()))
+            else:
+                add(ref)
+    if Path(source.path).suffix.lower() == ".go":
+        for block in re.findall(
+            r"^\s*import\s*\((.*?)^\s*\)", source.text, re.MULTILINE | re.DOTALL
+        ):
+            for ref in re.findall(r"""["`]([^"`\n]+)["`]""", block):
+                add(ref)
+        for ref in re.findall(
+            r"""^\s*import\s+(?:[\w.]+\s+)?["`]([^"`\n]+)["`]""",
+            source.text,
+            re.MULTILINE,
+        ):
+            add(ref)
     return found
 
 
@@ -438,17 +719,19 @@ def best_hit_lines(source: Source, words: list[str], limit: int = 2) -> list[int
 
 
 @lru_cache(maxsize=32)
-def python_blocks(text: str) -> tuple[tuple[int, int], ...]:
+def python_blocks(text: str) -> tuple[tuple[int, int], ...] | None:
     """Line spans (0-based, end exclusive) of every Python def and class.
 
     Cached because the same file is queried for several hits per question, and
     parsing it once is the difference between AST bounds costing milliseconds
-    and costing tens of milliseconds per query.
+    and costing tens of milliseconds per query. Returns None when the file does
+    not parse, so a valid file with no block around the hit is not confused with
+    an unparseable one.
     """
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return ()
+        return None
     spans: list[tuple[int, int]] = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -466,8 +749,11 @@ def python_block_bounds(text: str, hit: int) -> tuple[int, int] | None:
     instead of the old fixed hit+8 window dragging in the next declaration.
     Returns None when the file does not parse or `hit` is not in a def/class.
     """
+    blocks = python_blocks(text)
+    if not blocks:
+        return None
     best: tuple[int, int] | None = None
-    for start, end in python_blocks(text):
+    for start, end in blocks:
         if start <= hit < end and (best is None or end - start < best[1] - best[0]):
             best = (start, end)
     return best
@@ -504,6 +790,40 @@ def indented_block_end(lines: list[str], start: int, hit: int) -> int | None:
     return end
 
 
+def declaration_encloses(lines: list[str], start: int, hit: int) -> bool:
+    """True when the declaration on line `start` still covers `hit`.
+
+    Local `const` lines are declarations too, so the nearest declaration before
+    a hit is not always the one that encloses it.
+    """
+    if start == hit:
+        return True
+    line = lines[start]
+    base = len(line) - len(line.lstrip())
+    for index in range(start + 1, hit + 1):
+        stripped = lines[index].strip()
+        if not stripped:
+            continue
+        indent = len(lines[index]) - len(lines[index].lstrip())
+        if indent > base:
+            continue
+        if stripped == "{":
+            # Allman style puts the opening brace on its own line.
+            continue
+        if stripped[0] in "})]":
+            return index == hit
+        return False
+    return True
+
+
+def enclosing_declaration(lines: list[str], hit: int) -> int | None:
+    """Nearest declaration before `hit` whose block still contains `hit`."""
+    for index in range(min(hit, len(lines) - 1), -1, -1):
+        if declaration_name(lines[index]) and declaration_encloses(lines, index, hit):
+            return index
+    return None
+
+
 def block_bounds(lines: list[str], hit: int, path: str = "") -> tuple[int, int]:
     """The function or block containing `hit`, from its declaration down past it.
 
@@ -515,16 +835,23 @@ def block_bounds(lines: list[str], hit: int, path: str = "") -> tuple[int, int]:
     Takes the already-split lines so callers that hold a `Source` do not split the
     whole file again for every hit.
     """
-    start = None
-    for index in range(min(hit, len(lines) - 1), -1, -1):
-        if declaration_name(lines[index]):
-            start = index
-            break
+    start: int | None = None
     end: int | None = None
-    if path and Path(path).suffix.lower() == ".py":
-        bounds = python_block_bounds("\n".join(lines), hit)
-        if bounds is not None:
-            start, end = bounds
+    suffix = Path(path).suffix.lower() if path else ""
+    if suffix == ".py":
+        text = "\n".join(lines)
+        blocks = python_blocks(text)
+        if blocks is not None:
+            # Valid Python: AST bounds are exact. A hit outside every def/class
+            # has no enclosing block, so use the fallback window instead of a
+            # declaration from earlier in the file.
+            bounds = python_block_bounds(text, hit)
+            if bounds is not None:
+                start, end = bounds
+        else:
+            start = enclosing_declaration(lines, hit)
+    else:
+        start = enclosing_declaration(lines, hit)
     if start is None:
         start = max(0, hit - 6)
     if end is None:
@@ -540,9 +867,9 @@ def block_bounds(lines: list[str], hit: int, path: str = "") -> tuple[int, int]:
     return start, end
 
 
-def enclosing_block(text: str, hit: int) -> tuple[int, int]:
+def enclosing_block(text: str, hit: int, path: str = "") -> tuple[int, int]:
     """`block_bounds` for a caller holding text rather than a `Source`."""
-    return block_bounds(text.splitlines(), hit)
+    return block_bounds(text.splitlines(), hit, path)
 
 
 LINE_CAP = 240
@@ -607,37 +934,51 @@ def rank(
     median rank of 40: their files matched the *parts* of an identifier but were
     outscored by files full of generic occurrences of one part.
     """
-    if not words:
-        return []
     phrase_low = (phrase or "").strip().lower()
-    use_phrase = len(phrase_low) > 3
+    if not words and (len(phrase_low) <= 1 or phrase_low in STOPWORDS
+                      or phrase_low in SHORT_STOPWORDS):
+        return []
+    use_phrase = len(phrase_low) > 1
     # A query that is a single identifier is a lookup, not a topic. Any file that
     # contains that exact identifier outranks every file that merely contains its
     # parts, whatever the part counts say. 2.24.0 ranked three needles that live in
     # exactly one file at 13, 37 and 130 for this reason: `maxMb` and
     # `ensureApiKeysBaseUrlColumn` split into common words, and a file mentioning
     # `max` forty times outscored the one file holding the answer. A x3 multiplier
-    # cannot beat a hundred partial hits; a tier can.
+    # cannot beat a hundred partial hits; a tier can. The match is bounded so
+    # `auth` does not match inside `author`, and it applies to 2-3 character
+    # identifiers (`api`, `db`) as well: the boundary makes them safe.
     lookup = (
         bool(phrase_low)
-        and len(phrase_low) > 3
+        and len(phrase_low) > 1
         and not any(character.isspace() for character in phrase_low)
     )
+    phrase_re = None
+    if use_phrase and re.fullmatch(r"[a-z_$][a-z0-9_$]*", phrase_low):
+        phrase_re = re.compile(
+            r"(?<![a-z0-9_$])" + re.escape(phrase_low) + r"(?![a-z0-9_$])"
+        )
+    word_roots = {word: stem(word) for word in words}
     scored: list[tuple[float, bool, Source]] = []
     for source in files:
-        if not any(word in source.low for word in words):
+        if phrase_re is not None:
+            has_phrase = phrase_re.search(source.low) is not None
+        else:
+            has_phrase = use_phrase and phrase_low in source.low
+        matched = any(word in source.low for word in words)
+        if not has_phrase and not matched:
             continue
         hits = 0
         co_occur = 0
         for low_line in source.lowered:
             present = sum(1 for word in words if word in low_line)
+            roots = len({word_roots[word] for word in words if word in low_line})
             if present:
                 hits += present
-                if present >= 2:
+                if roots >= 2:
                     co_occur += 1
         symbol_hits = sum(1 for word in words if word in source.symbols)
         score = (hits + 4 * symbol_hits + 3 * co_occur) / (1.0 + len(source.text) / 4000.0)
-        has_phrase = use_phrase and phrase_low in source.low
         if has_phrase and not lookup:
             # A sentence that happens to appear verbatim is strong but not decisive.
             score *= 3.0
@@ -794,6 +1135,7 @@ def plan_context(
     ranges: set[tuple[str, int, int]] = set()
     mapped: set[str] = set()
     seen_text: set[str] = set()
+    seen_path_text: set[tuple[str, str]] = set()
 
     def total_chars() -> int:
         count = max(1, len(chunks))
@@ -829,14 +1171,21 @@ def plan_context(
         """
         nonlocal chars
         stripped = chunk.text.strip()
-        if not stripped or stripped in seen_text:
+        if not stripped:
+            return False
+        key = (chunk.path, stripped)
+        if key in seen_path_text:
+            return False
+        if chunk.kind != "map" and stripped in seen_text:
             return False
         extra = len(f"### {chunk.label}\n") + len(chunk.text)
         count = len(chunks) + 1
         if chars + extra + 2 * (count - 1) + len(f"# context ({count} chunks)\n") > budget_chars:
             return False
         chunks.append(chunk)
-        seen_text.add(stripped)
+        seen_path_text.add(key)
+        if chunk.kind != "map":
+            seen_text.add(stripped)
         chars += extra
         return True
 
@@ -1010,7 +1359,6 @@ def build_context_lean(
     budget_chars = budget * 4
     chunks: list[tuple[str, str]] = []
     chars = 0
-    mapped = 0
 
     def take(label: str, text: str, limit: int) -> bool:
         nonlocal chars
@@ -1028,11 +1376,9 @@ def build_context_lean(
             block = "\n".join(outline(source))
             if not block:
                 continue
-            extra = len(f"### {source.path}\n") + len(block)
-            if mapped + extra > map_limit:
-                continue
-            if take(source.path, block, budget_chars):
-                mapped += extra
+            # `take` checks the exact rendered size, header and separators
+            # included, against the 40% map share.
+            take(source.path, block, map_limit)
 
     if "excerpt" in active:
         for _score, source in ranked:
@@ -1132,6 +1478,7 @@ def auto_queries(
     candidates = sorted(
         ident for ident, paths in where.items()
         if len(paths) <= rare and ident.lower() not in STOPWORDS
+        and ident.lower() not in CODE_KEYWORDS
     )
     if not candidates:
         return []
@@ -1173,8 +1520,8 @@ def describe_queries(
     """Questions asked in prose: the comment above a declaration, answered by it.
 
     A lookup benchmark asks for an identifier that appears in the question, so
-    the retrieval ladder never has to read meaning. These questions name no part
-    of the symbol: the comment says what the thing does, and the answer is the
+    the retrieval ladder never has to read meaning. These questions do not name
+    the symbol: the comment says what the thing does, and the answer is the
     declaration it sits on. `needles` stays the symbol, so the existing scorer
     grades them without a second definition of success.
 
@@ -1183,6 +1530,8 @@ def describe_queries(
     """
     where: dict[str, set[str]] = {}
     for source in files:
+        if code_only and Path(source.path).suffix.lower() in PROSE_EXT:
+            continue
         for ident in set(IDENT_RE.findall(source.text)):
             where.setdefault(ident, set()).add(source.path)
 
@@ -1196,7 +1545,7 @@ def describe_queries(
             if not match:
                 continue
             name = match.group(1)
-            if len(name) < 4 or name.lower() in STOPWORDS:
+            if len(name) < 4 or name.lower() in STOPWORDS or name.lower() in CODE_KEYWORDS:
                 continue
             if len(where.get(name, ())) > rare:
                 continue
@@ -1281,6 +1630,8 @@ def phases_of(spec: str | None) -> set[str] | None:
     if not spec:
         return None
     wanted = {part.strip().lower() for part in spec.split(",") if part.strip()}
+    if not wanted:
+        return None
     unknown = wanted - set(PHASES)
     if unknown:
         raise SystemExit(
@@ -1302,6 +1653,9 @@ def empty_corpus(path: Path | str) -> int:
     root = Path(path)
     if not root.exists():
         print(f"ctx: {root} does not exist", file=sys.stderr)
+        return 1
+    if root.is_file():
+        print(f"ctx: {root} is a file, not a directory", file=sys.stderr)
         return 1
     print(
         f"no source files under {root} yet -- nothing to rank.\n"
@@ -1348,6 +1702,7 @@ def cmd_query(args) -> int:
     if not files:
         return empty_corpus(args.path)
     words = words_of(args.question)
+    phases = phases_of(getattr(args, "phases", None))
     if getattr(args, "rank_only", False):
         # The ranking without the content: for an agent that wants to choose its
         # own reads, or a human checking that the question is even landing.
@@ -1370,7 +1725,6 @@ def cmd_query(args) -> int:
     expand = args.expand
     if rc.get("expand", "").lower() in {"off", "false", "0", "no"}:
         expand = False
-    phases = phases_of(getattr(args, "phases", None))
     if args.lean:
         body, used, chunks = build_context_lean(
             corpus, words, budget, args.question, phases=phases
@@ -1383,6 +1737,15 @@ def cmd_query(args) -> int:
     elapsed = (time.perf_counter() - started) * 1000
 
     if not body.strip():
+        if args.json:
+            print(json.dumps({
+                "question": args.question,
+                "words": words,
+                "tokens": used,
+                "chunks": chunks,
+                "ms": round(elapsed, 1),
+                "context": "",
+            }, indent=2))
         print(
             f"no match for {args.question!r} in {len(files)} files",
             file=sys.stderr,
@@ -1471,22 +1834,52 @@ def queries_from_file(path: Path) -> list[dict]:
     of questions with known answers is the only way to measure the thing this
     tool exists for — answering a question — instead of only looking up a symbol.
     """
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    items = raw.get("tasks", raw) if isinstance(raw, dict) else raw
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise SystemExit(f"cannot read --queries file {path}: {exc}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"cannot parse --queries file {path}: {exc}")
+    if isinstance(raw, dict):
+        items = raw.get("tasks")
+        if items is None and any(k in raw for k in ("needles", "answer", "answers")):
+            items = [raw]
+    else:
+        items = raw
+    if not isinstance(items, list):
+        raise SystemExit(
+            f"--queries file {path} must be a list of questions or {{\"tasks\": [...]}}"
+        )
+
+    def needle_list(value) -> list[str]:
+        if isinstance(value, str):
+            return [value] if value else []
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return [str(value)]
+        if isinstance(value, (list, tuple)):
+            return [
+                str(item) for item in value
+                if isinstance(item, (str, int, float)) and not isinstance(item, bool)
+                and str(item)
+            ]
+        return []
+
     out: list[dict] = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        needles = item.get("needles")
-        if not needles and item.get("answers"):
-            needles = [str(a) for a in item["answers"]]
-        if not needles and item.get("answer"):
-            needles = [str(item["answer"])]
+        needles = needle_list(item.get("needles"))
+        if not needles:
+            needles = needle_list(item.get("answers"))
+        if not needles:
+            needles = needle_list(item.get("answer"))
         if not needles:
             continue
+        question = item.get("question")
         out.append({
-            "question": str(item.get("question", needles[0])),
-            "needles": [str(n) for n in needles],
+            "question": str(question) if question is not None and str(question).strip()
+            else needles[0],
+            "needles": needles,
         })
     return out
 
@@ -1526,24 +1919,38 @@ def missing_facts(context: str, queries: list[dict]) -> list[str]:
 def query_search(query: dict) -> tuple[list[str], str]:
     """The words to rank on and the phrase to match, from a question.
 
-    Every fact the question needs is searched for, not just the first. A
-    multi-fact task whose second fact is never queried is scored on retrieval
-    that was never attempted, which would make `complete` measure luck. A
-    single-fact task keeps the lookup tier, because it has a phrase to match
-    verbatim; a multi-fact one has no single phrase, and applying the tier to
-    its first fact ranks by one needle while grading on several.
+    The question text is what was asked, so it is what retrieval searches;
+    `needles` are the facts the answer must contain, not the query. For a
+    generated identifier lookup the question is the identifier, so nothing
+    changes there. A task-file or description question now searches its own
+    words, and the symbol in `needles` scores the result instead of giving the
+    search the answer. A question with no searchable words falls back to its
+    needles.
+
+    Every fact the question needs is still scored for, not just the first. A
+    multi-fact task searches the question and has no single phrase; a
+    single-fact task keeps its question as the phrase for the lookup tier.
 
     One derivation for every caller: bench, diagnose, next and the scorer's
     baseline. Before 3.3.1 diagnose and next kept private copies that searched
     only a multi-fact question's first fact; only bench searched every fact.
     """
     needles = query["needles"]
+    question = str(query.get("question") or "").strip()
+    search = question or " ".join(needles)
     words: list[str] = []
-    for needle in needles:
-        for word in words_of(needle):
-            if word not in words:
-                words.append(word)
-    phrase = needles[0] if len(needles) == 1 else ""
+    for word in words_of(search):
+        if word not in words:
+            words.append(word)
+    if not words:
+        # A question with no searchable words carries no evidence; fall back to
+        # the facts rather than ranking nothing.
+        for needle in needles:
+            for word in words_of(needle):
+                if word not in words:
+                    words.append(word)
+        search = needles[0] if len(needles) == 1 else ""
+    phrase = search if len(needles) == 1 else ""
     return words, phrase
 
 
@@ -1552,7 +1959,7 @@ def bench_rows(
     queries: list[dict],
     budget: int,
     phases: set[str] | None = None,
-) -> list[tuple[float, int, int, float, str]]:
+) -> list[tuple[float, float, int, float, str, float]]:
     """One pass at one budget: every policy over every query.
 
     Extracted from cmd_bench so a sweep and an ablation can call it with other
@@ -1578,7 +1985,7 @@ def bench_rows(
         return body, tokens(body)
 
     def lean(words, phrase):
-        return build_context_lean(corpus, words, budget, phrase)[:2]
+        return build_context_lean(corpus, words, budget, phrase, phases=phases)[:2]
 
     def intelligence(words, phrase):
         return build_context(
@@ -1645,8 +2052,11 @@ def report_sweep(
     budgets: list[int] = []
     for part in str(args.sweep).split(","):
         part = part.strip()
-        if not part.isdigit():
-            print(f"--sweep expects comma-separated integers, got {part!r}", file=sys.stderr)
+        if not part.isdigit() or int(part) <= 0:
+            print(
+                f"--sweep expects comma-separated positive integers, got {part!r}",
+                file=sys.stderr,
+            )
             return 2
         budgets.append(int(part))
     budgets = sorted(set(budgets))
@@ -1700,9 +2110,34 @@ def cmd_bench(args) -> int:
     phases = phases_of(getattr(args, "phases", None))
 
     if getattr(args, "sweep", None):
+        conflicts = []
+        for flag, attr in (
+            ("--floor", "floor"),
+            ("--complete-floor", "complete_floor"),
+            ("--json", "json"),
+            ("--diagnose", "diagnose"),
+            ("--ablate", "ablate"),
+        ):
+            value = getattr(args, attr, None)
+            if value is not None and value is not False:
+                conflicts.append(flag)
+        if conflicts:
+            print(
+                f"--sweep cannot be combined with {', '.join(conflicts)}: "
+                "a sweep measures each budget in turn, so these apply to no single row",
+                file=sys.stderr,
+            )
+            return 2
         return report_sweep(corpus, queries, args, phases)
 
     rows = bench_rows(corpus, queries, args.budget, phases)
+    json_out = bool(getattr(args, "json", False))
+
+    def say(*parts, **kwargs):
+        # With --json stdout is one JSON document; the human report goes to stderr.
+        if json_out:
+            kwargs.setdefault("file", sys.stderr)
+        print(*parts, **kwargs)
 
     # Only policies that respect the budget can win: a dump that blows it is not
     # comparable, and scoring it as if it fit is how a compression benchmark lies.
@@ -1711,14 +2146,14 @@ def cmd_bench(args) -> int:
     rows.sort(key=lambda row: (-row[0], row[1], row[3]))
 
     scope = " (code-only)" if getattr(args, "code_only", False) else ""
-    print(f"corpus: {args.path}  files: {len(files)}  queries: {len(queries)}  "
+    say(f"corpus: {args.path}  files: {len(files)}  queries: {len(queries)}  "
           f"budget: {args.budget}{scope}")
-    print("objective: recall first, tokens second, speed third")
-    print("tokens is what the policy ACTUALLY emitted; over = it blew the budget")
-    print("recall is a proportion of the queries, so its 95% interval follows it:")
-    print("a one-query difference sits inside that bracket and is not a result\n")
-    print("| policy | recall | complete | tokens | over | ms |")
-    print("| --- | --- | --- | --- | --- | --- |")
+    say("objective: recall first, tokens second, speed third")
+    say("tokens is what the policy ACTUALLY emitted; over = it blew the budget")
+    say("recall is a proportion of the queries, so its 95% interval follows it:")
+    say("a one-query difference sits inside that bracket and is not a result\n")
+    say("| policy | recall | complete | tokens | over | ms |")
+    say("| --- | --- | --- | --- | --- | --- |")
 
     misreported = 0
     for mean_recall, mean_tokens, over, mean_ms, name, complete in rows:
@@ -1730,13 +2165,13 @@ def cmd_bench(args) -> int:
         # the guard against calling one query a result.
         low, high = wilson(round(mean_recall * len(queries)), len(queries))
         if not brackets((low, high), mean_recall):
-            print(
+            say(
                 f"BUG: {name} recall {mean_recall:.3f} falls outside its own "
                 f"interval {low:.3f}-{high:.3f}",
                 file=sys.stderr,
             )
             misreported += 1
-        print(
+        say(
             f"| {name} | {mean_recall:.3f} ({low:.3f}-{high:.3f}) | "
             f"{complete:.3f} | {mean_tokens:.0f} | {flag} | {mean_ms:.1f} |"
         )
@@ -1745,31 +2180,31 @@ def cmd_bench(args) -> int:
     # Refusing to summarise it is the only honest response, and it fails the job
     # rather than leaving the numbers on the page to be quoted later.
     if misreported:
-        print(f"\n{misreported} row(s) reported an interval that excludes their recall",
+        say(f"\n{misreported} row(s) reported an interval that excludes their recall",
               file=sys.stderr)
         return 1
 
-    print(f"\nbest within budget (recall, then tokens, then ms): {within[0][4]}")
+    say(f"\nbest within budget (recall, then tokens, then ms): {within[0][4]}")
 
     by_name = {row[4]: row for row in rows}
     if "intelligence" in by_name and "lean" in by_name:
         ai = by_name["intelligence"]
         ln = by_name["lean"]
-        print(
+        say(
             f"intelligence vs lean: recall {ai[0] - ln[0]:+.3f}, "
             f"tokens {ai[1] - ln[1]:+.0f}"
         )
         if ai[0] <= ln[0] and ai[1] >= ln[1]:
-            print("lean wins on both -- intelligence-first is paying for nothing here")
+            say("lean wins on both -- intelligence-first is paying for nothing here")
 
     if getattr(args, "ablate", False):
         # Which phases earn their tokens? Remove each one and re-measure. A phase
         # whose removal costs nothing is charging the budget for itself.
         base = next(row for row in rows if row[4] == "intelligence")
         active = phases if phases is not None else set(PHASES)
-        print("\nablation (intelligence, one phase removed)")
-        print("| removed | recall | tokens | d recall | d tokens |")
-        print("| --- | --- | --- | --- | --- |")
+        say("\nablation (intelligence, one phase removed)")
+        say("| removed | recall | tokens | d recall | d tokens |")
+        say("| --- | --- | --- | --- | --- |")
         for phase in PHASES:
             if phase not in active:
                 continue
@@ -1778,7 +2213,7 @@ def cmd_bench(args) -> int:
                 continue
             sub_rows = bench_rows(corpus, queries, args.budget, sub)
             intel = next(row for row in sub_rows if row[4] == "intelligence")
-            print(
+            say(
                 f"| {phase} | {intel[0]:.3f} | {intel[1]:.0f} | "
                 f"{intel[0] - base[0]:+.3f} | {intel[1] - base[1]:+.0f} |"
             )
@@ -1806,7 +2241,7 @@ def cmd_bench(args) -> int:
             # number that names a fix cannot disagree again.
             for needle in missing_facts(context, [query]):
                 missed += 1
-                holders = [s.path for s in files if needle in s.text]
+                holders = [s.path for s in files if needle.lower() in s.low]
                 if not holders:
                     missing_file += 1
                     continue
@@ -1831,7 +2266,7 @@ def cmd_bench(args) -> int:
                 f" (rank of the missed file: median {positions[len(positions) // 2]}, "
                 f"within top 10: {inside}/{len(positions)})"
             )
-        print(
+        say(
             f"\ndiagnose: {missed} missing facts -- never ranked: {not_ranked}, "
             f"ranked but not emitted: {not_emitted}, absent from corpus: {missing_file}{detail}"
         )
@@ -1845,11 +2280,12 @@ def cmd_bench(args) -> int:
             "policies": {
                 name: {
                     "recall": round(recall, 3),
+                    "complete": round(complete, 3),
                     "tokens": round(tokens_, 0),
                     "over_budget": over,
                     "ms": round(ms, 1),
                 }
-                for recall, tokens_, over, ms, name in rows
+                for recall, tokens_, over, ms, name, complete in rows
             },
         }, indent=2))
 
@@ -1868,7 +2304,7 @@ def cmd_bench(args) -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"\nfloor held: intelligence recall {got:.3f} >= {floor:.3f}")
+        say(f"\nfloor held: intelligence recall {got:.3f} >= {floor:.3f}")
     # 3.3.0 — completeness gets its own floor. Recall says how much evidence
     # arrived; complete says whether the question can be answered at all. A
     # floor on recall alone lets a context carrying two of three facts pass
@@ -1885,7 +2321,7 @@ def cmd_bench(args) -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"\nfloor held: intelligence complete {got_c:.3f} >= {complete_floor:.3f}")
+        say(f"\nfloor held: intelligence complete {got_c:.3f} >= {complete_floor:.3f}")
     return 0
 
 
@@ -1925,7 +2361,7 @@ def cmd_next(args) -> int:
         # `bench --diagnose` counted as three read as twelve. Both now ask
         # `missing_facts`, so neither can drift from the other.
         for needle in missing_facts(context, [query]):
-            holders = [source for source in corpus.files if needle in source.text]
+            holders = [source for source in corpus.files if needle.lower() in source.low]
             ranked_paths = [
                 source.path for _score, source in rank(corpus.files, words, phrase)
             ]
@@ -1989,6 +2425,12 @@ def cmd_next(args) -> int:
 
 
 def cmd_selftest(_args) -> int:
+    if not __debug__:
+        print(
+            "ctx: selftest uses Python assertions; do not run with -O/-OO",
+            file=sys.stderr,
+        )
+        return 1
     checks = 0
 
     assert split_identifier("refreshToken") == ["refresh", "token"], "camelCase split"
@@ -2350,6 +2792,7 @@ def cmd_selftest(_args) -> int:
             (lock_root / "package-lock.json").write_text('{"lockfileVersion": 3}')
             (lock_root / "Cargo.lock").write_text('[[package]]\nname = "x"\n')
             (lock_root / "uv.lock").write_text('version = 1\n')
+            (lock_root / "pnpm-lock.yaml").write_text("lockfileVersion: '6.0'\n")
             (lock_root / "go.sum").write_text("example.com/mod v1.0.0 h1:abc=\n")
             (lock_root / "data.json").write_text('{"keep": true}')
             lock_paths = sorted(source.path for source in load(lock_root))
@@ -2404,8 +2847,400 @@ def cmd_selftest(_args) -> int:
         assert len(both) == 4, f"mixed mode must respect the count: {both}"
         checks += 2
 
+    # 3.5.1 — audit fixes, each pinned so it cannot regress silently.
+    assert tokens("") == 0, "empty text costs zero tokens"
+    checks += 1
+
+    # Ranking: whole-identifier matching, 2-3 character lookups, 2-character and
+    # non-ASCII query words, stemmed stopwords, phrase-only queries, co-occurrence.
+    noise = Source("noise.py", "author = 1\n" * 40)
+    holder = Source("answer.py", "def auth(x):\n    return auth\n")
+    assert rank([noise, holder], words_of("auth"), "auth")[0][1].path == "answer.py", \
+        "an identifier lookup must match a whole identifier, not a substring"
+    noise = Source("noise.py", "rapidapi = 1\n" * 40)
+    holder = Source("answer.py", "def api(limit):\n    return api\n")
+    assert rank([noise, holder], words_of("api"), "api")[0][1].path == "answer.py", \
+        "a 3-character identifier lookup must outrank partial-hit noise"
+    assert words_of("db") == ["db"], "2-character identifiers must be query words"
+    assert words_of("你好"), "non-ASCII query words must survive"
+    assert "return" not in words_of("returns"), "a stem must not smuggle a stopword in"
+    assert "is" not in words_of("where is the refresh token"), \
+        "standalone 2-letter stopwords stay out of prose queries"
+    assert rank([Source("v.py", "version = v1.2\n")], words_of("v1.2"), "v1.2")[0][1].path == "v.py", \
+        "a phrase-only query must still rank its file"
+    handled = Source("one.py", "handled\n")
+    expected_score = 2 / (1.0 + len(handled.text) / 4000.0)
+    assert abs(rank([handled], words_of("handled"), "handled")[0][0] - expected_score) < 1e-9, \
+        "a word and its own stem must not count as two co-occurring words"
+    checks += 8
+
+    # Related: relative paths keep their directory, import lists resolve, URLs do not.
+    shared = [
+        Source("a/core.js", "function aOne() {}\n"),
+        Source("b/core.js", "function bOne() {}\n"),
+    ]
+    for entry in (
+        Source("index.html", '<script src="./b/core.js"></script>\n'),
+        Source("index.html", '<script src="/b/core.js"></script>\n'),
+        Source("b/index.html", '<script src="core.js"></script>\n'),
+    ):
+        assert related(entry, stem_index(shared + [entry])) == ["b/core.js"], \
+            f"a relative reference must keep its directory: {entry.path}"
+    js = [
+        Source("main.js", 'import { helper } from "./util.js";\n'),
+        Source("util.js", "export function helper() {}\n"),
+    ]
+    assert related(js[0], stem_index(js)) == ["util.js"], \
+        "extension-bearing JS import must resolve"
+    js2 = [
+        Source("main.js", "import foo from './a';\n"),
+        Source("a.js", "x = 1\n"),
+        Source("foo.js", "y = 1\n"),
+    ]
+    assert related(js2[0], stem_index(js2)) == ["a.js"], \
+        "an import binding is not an imported path"
+    py = [
+        Source("m.py", "import alpha, beta\n"),
+        Source("alpha.py", "x = 1\n"),
+        Source("beta.py", "y = 1\n"),
+    ]
+    assert set(related(py[0], stem_index(py))) == {"alpha.py", "beta.py"}, \
+        "comma imports must all resolve"
+    go = [
+        Source("main.go", 'import (\n\t"example.com/app/util"\n)\n'),
+        Source("util.go", "package util\n"),
+    ]
+    assert related(go[0], stem_index(go)) == ["util.go"], \
+        "Go quoted block imports must resolve"
+    for url in ("https://cdn.example.com/a.css", "//cdn.example.com/a.css", "#frag",
+                "data:text/css,body{}", "mailto:a@b.c"):
+        page = Source("index.html", f'<link href="{url}">\n')
+        assert related(page, stem_index([page, Source("a.css", "body{}\n")])) == [], \
+            f"external reference must not resolve locally: {url}"
+    nested = [
+        Source("alpha.js", "export function rootAlpha() {}\n"),
+        Source("pkg/alpha.js", "export function pkgAlpha() {}\n"),
+        Source("pkg/main.js", "import './alpha';\n"),
+    ]
+    assert related(nested[2], stem_index(nested)) == ["pkg/alpha.js"], \
+        "an extensionless relative import must resolve in its own directory"
+    missing = [
+        Source("util.js", "export function rootUtil() {}\n"),
+        Source("pkg/main.js", "import './missing/util.js';\n"),
+    ]
+    assert related(missing[1], stem_index(missing)) == [], \
+        "a missing relative path must not fall back to an unrelated same-stem file"
+    checks += 8
+
+    # .gitignore: anchored globs, slash patterns, globstar, negation and classes.
+    assert is_ignored(Path("secret.json"), ["/*.json"]), "anchored wildcard matches at the root"
+    assert not is_ignored(Path("sub/keep.json"), ["/*.json"]), "anchored wildcard stays at the root"
+    assert is_ignored(Path("tests/fixtures/a.json"), ["tests/fixtures/*.json"]), "slash glob matches"
+    assert not is_ignored(Path("tests/fixtures/a.py"), ["tests/fixtures/*.json"]), \
+        "slash glob keeps other files"
+    assert is_ignored(Path("docs/build/a.py"), ["docs/build"]), \
+        "a slash pattern ignores its root directory"
+    assert not is_ignored(Path("src/docs/build/b.py"), ["docs/build"]), \
+        "a slash pattern stays root-relative"
+    assert is_ignored(Path("a/x/y/b.py"), ["a/**/b.py"]), "globstar matches nested paths"
+    assert not is_ignored(Path("keep.py"), ["*.py", "!keep.py"]), "a negation re-includes a file"
+    assert is_ignored(Path("drop.py"), ["*.py", "!keep.py"]), \
+        "a negation does not keep other files"
+    assert is_ignored(PureWindowsPath(r"build\x.py"), ["/build"]), \
+        "Windows separators honour anchored ignores"
+    assert is_ignored(Path("filea.py"), ["file[^0-9].py"]), \
+        "a negated character class matches like git"
+    checks += 11
+
+    # A tree with nested .gitignore, a lockfile and a NUL-bearing source file.
+    with tempfile.TemporaryDirectory() as ign_tmp:
+        ign_root = Path(ign_tmp)
+        (ign_root / ".gitignore").write_text(
+            "/*.json\ntests/fixtures/*.json\ndocs/output\n", encoding="utf-8"
+        )
+        (ign_root / "app.py").write_text("def handler():\n    return 1\n", encoding="utf-8")
+        (ign_root / "secret.json").write_text('{"keep": false}', encoding="utf-8")
+        (ign_root / "sub").mkdir()
+        (ign_root / "sub" / "keep.json").write_text('{"keep": true}', encoding="utf-8")
+        (ign_root / "tests" / "fixtures").mkdir(parents=True)
+        (ign_root / "tests" / "fixtures" / "a.json").write_text('{"skip": true}', encoding="utf-8")
+        (ign_root / "tests" / "fixtures" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (ign_root / "docs" / "output").mkdir(parents=True)
+        (ign_root / "docs" / "output" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (ign_root / "src" / "docs" / "output").mkdir(parents=True)
+        (ign_root / "src" / "docs" / "output" / "b.py").write_text("x = 1\n", encoding="utf-8")
+        (ign_root / "generated").mkdir()
+        (ign_root / "generated" / ".gitignore").write_text("gen.py\n", encoding="utf-8")
+        (ign_root / "generated" / "gen.py").write_text("x = 1\n", encoding="utf-8")
+        (ign_root / "generated" / "hand.py").write_text("x = 1\n", encoding="utf-8")
+        (ign_root / "pnpm-lock.yaml").write_text("lockfileVersion: '6.0'\n", encoding="utf-8")
+        (ign_root / "blob.py").write_bytes(b"\x00\x01binary\x00")
+        ign_names = sorted(source.path for source in load(ign_root))
+        assert ign_names == [
+            "app.py", "generated/hand.py", "src/docs/output/b.py",
+            "sub/keep.json", "tests/fixtures/a.py",
+        ], f"root and nested .gitignore, lockfiles and NUL bytes must filter: {ign_names}"
+    checks += 1
+
+    with tempfile.TemporaryDirectory() as file_tmp:
+        file_path = Path(file_tmp) / "ctx.py"
+        file_path.write_text("x = 1\n", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc_file = empty_corpus(file_path)
+        assert rc_file == 1 and "is a file, not a directory" in err.getvalue(), \
+            "an existing file passed as a corpus must be named as a file"
+    checks += 1
+
+    # Planning: block bounds, AST path, lean map share, map dedupe, phase parsing.
+    fn_block = (
+        ["function alpha() {"]
+        + [f"  const step{i} = {i};" for i in range(60)]
+        + ["  doWork();", "  return step0;", "}"]
+    )
+    assert block_bounds(fn_block, 61, "app.js") == (0, 64), \
+        "a local const must not replace the function that encloses the hit"
+    allman = ["function alpha()", "{"] + ["  statement();"] * 60 + ["  doWork();", "}"]
+    assert block_bounds(allman, 62, "app.js") == (0, 64), \
+        "an opening brace on its own line must not drop the enclosing function"
+    nested_js = "function outer() {\n  function inner() {\n    return 1;\n  }\n  doWork();\n}\n"
+    assert block_bounds(nested_js.splitlines(), 4, "app.js") == (0, 6), \
+        "a closed inner function must not enclose a later hit"
+    py_out = (
+        "def helper():\n" + "".join(f"    x{i} = {i}\n" for i in range(70))
+        + "    return 1\nCONSTANT = 42\n"
+    )
+    assert block_bounds(py_out.splitlines(), 72, "m.py") == (66, 73), \
+        "a module-level Python hit gets the fallback window, not the whole file"
+    commented = "def f():\n    x = 1\n# comment\n    return x\n"
+    assert enclosing_block(commented, 1, "x.py") == (0, 4), \
+        "enclosing_block must pass the path so Python AST bounds are used"
+    lean_many = [
+        Source(f"f{i}.py", f"def handler_{i}():\n    token_refresh = {i}\n    return token_refresh\n")
+        for i in range(60)
+    ]
+    _, map_used, _ = build_context_lean(
+        Corpus(lean_many), ["token", "refresh"], 1000, phases={"map"}
+    )
+    assert map_used <= 400, f"lean map share must stay within 40%: {map_used} > 400"
+    same_outline = [
+        Source("a.py", "def handler():\n    return 'refresh token in a'\n"),
+        Source("b.py", "def handler():\n    return 'refresh token in b'\n"),
+    ]
+    assert [chunk.path for chunk in plan_context(
+        Corpus(same_outline), ["refresh", "token"], 1000, phases={"map"}
+    )] == ["a.py", "b.py"], \
+        "two ranked files with the same outline must both appear in the map phase"
+    assert phases_of(" ") is None and phases_of(",") is None, \
+        "a whitespace phase list means all phases"
+    checks += 8
+
+    # Description and task questions search their own text; needles only score.
+    desc_q = {"question": "Close the heavy iron door when the room is empty", "needles": ["shut_gate"]}
+    desc_words, desc_phrase = query_search(desc_q)
+    assert "door" in desc_words and "empty" in desc_words and "shut" not in desc_words, \
+        f"description questions must search their prose: {desc_words}"
+    assert desc_phrase == desc_q["question"], \
+        "a single-fact description question keeps its prose phrase"
+    assert query_search({"question": "refresh_token", "needles": ["refresh_token"]}) == \
+        query_search({"needles": ["refresh_token"]}), \
+        "identifier lookups must be unchanged by the question-text fix"
+    decoy = Source("decoy.py", "Close the heavy iron door when the room is empty.\n")
+    target = Source(
+        "target.py",
+        "# Close the heavy iron door when the room is empty\n"
+        "# and quiet overnight\ndef shut_gate():\n    return 1\n",
+    )
+    assert any(
+        source.path == "decoy.py"
+        for _score, source in rank([target, decoy], desc_words, desc_phrase)
+    ), "a description question must rank a file that holds the prose words"
+    assert query_search({"question": "the of", "needles": ["refresh_token"]}) == \
+        query_search({"needles": ["refresh_token"]}), \
+        "a question with no searchable words falls back to its needles"
+    checks += 5
+
+    described_prose = [
+        Source(
+            "gate.py",
+            "# Close the heavy gate when the room is empty and dark\n"
+            "# so the heat stays inside overnight\ndef shut_gate():\n    return 1\n",
+        ),
+        Source("README.md", "The shut_gate helper closes the door.\n"),
+    ]
+    assert describe_queries(described_prose, 5, rare=1, code_only=True), \
+        "code_only rarity must skip prose when choosing description questions"
+    assert all(
+        q["needles"] != ["def"]
+        for q in auto_queries([Source("a.py", "def alpha():\n    return 1\n")], 5)
+    ), "language keywords are not generated lookup questions"
+    checks += 2
+
+    # Case-mismatched needles are located, not called absent from the corpus.
+    with tempfile.TemporaryDirectory() as mm_tmp, tempfile.TemporaryDirectory() as q_tmp:
+        mm_root = Path(mm_tmp)
+        big_text = (
+            "def giant():\n" + "".join(f"    x{i} = {i}\n" for i in range(100))
+            + "    policy = 'retrypolicy'\n"
+        )
+        (mm_root / "big.py").write_text(big_text, encoding="utf-8")
+        qfile = Path(q_tmp) / "q.json"
+        qfile.write_text(
+            json.dumps([{"question": "what policy", "needles": ["RetryPolicy"]}]),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_next = main([
+                "next", str(mm_root), "--queries", str(qfile),
+                "--phases", "map", "--json",
+            ])
+        payload = json.loads(out.getvalue())
+        assert rc_next == 0 and payload["misses"] and payload["misses"][0]["locations"], \
+            "a case-mismatched needle must be located, not reported absent"
+        diag_out = io.StringIO()
+        with contextlib.redirect_stdout(diag_out):
+            rc_diag = main([
+                "bench", str(mm_root), "--queries", str(qfile),
+                "--phases", "map", "--diagnose",
+            ])
+        diag_text = diag_out.getvalue()
+        assert rc_diag == 0 and "absent from corpus: 0" in diag_text \
+            and "ranked but not emitted: 1" in diag_text, \
+            "diagnose must classify a case-mismatched needle as ranked but not emitted"
+    checks += 2
+
+    # bench --json is one JSON document with complete; lean honours --phases.
+    with tempfile.TemporaryDirectory() as bench_tmp:
+        b_root = Path(bench_tmp)
+        (b_root / "alpha.py").write_text(
+            "def refresh_token():\n    return 'refresh token value'\n", encoding="utf-8"
+        )
+        (b_root / "beta.py").write_text("print(refresh_token)\n", encoding="utf-8")
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc_bench = main(["bench", str(b_root), "--queries", "2", "--json"])
+        payload = json.loads(out.getvalue())
+        assert rc_bench == 0 and "complete" in payload["policies"]["intelligence"], \
+            "bench --json must emit one valid JSON document with complete"
+    checks += 1
+
+    phases_corpus = Corpus([
+        Source("alpha.py", "def refresh_token():\n    return 'refresh token value'\n"),
+        Source("beta.py", "print(refresh_token)\n"),
+    ])
+    phases_q = [{"question": "refresh token", "needles": ["refresh_token"]}]
+    q_words, q_phrase = query_search(phases_q[0])
+    map_rows = {row[4]: row for row in bench_rows(phases_corpus, phases_q, 1000, {"map"})}
+    all_rows = {row[4]: row for row in bench_rows(phases_corpus, phases_q, 1000, None)}
+    expected_lean = build_context_lean(
+        phases_corpus, q_words, 1000, q_phrase, phases={"map"}
+    )[1]
+    assert map_rows["lean"][1] == expected_lean and map_rows["lean"][1] != all_rows["lean"][1], \
+        "bench lean policy must honour --phases"
+    checks += 1
+
+    with tempfile.TemporaryDirectory() as sweep_tmp:
+        s_root = Path(sweep_tmp)
+        (s_root / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        base_args = dict(
+            path=str(s_root), queries="1", budget=1000, seed=0, sweep="100,200",
+            ablate=False, rare=2, diagnose=False, json=False, code_only=False,
+            mix="ident", floor=None, complete_floor=None, phases=None,
+        )
+        for flag, override in (
+            ("--floor", {"floor": 0.5}),
+            ("--complete-floor", {"complete_floor": 0.5}),
+            ("--json", {"json": True}),
+            ("--diagnose", {"diagnose": True}),
+            ("--ablate", {"ablate": True}),
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc_conflict = cmd_bench(argparse.Namespace(**{**base_args, **override}))
+            assert rc_conflict == 2 and "--sweep cannot be combined with" in err.getvalue() \
+                and flag in err.getvalue(), f"--sweep must reject {flag} instead of ignoring it"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc_zero_sweep = cmd_bench(argparse.Namespace(**{**base_args, "sweep": "0"}))
+        assert rc_zero_sweep == 2 and "positive integers" in err.getvalue(), \
+            "--sweep 0 must be rejected as a non-positive budget"
+    checks += 2
+
+    # A non-positive --budget is a usage error, not a silent empty context.
+    for budget_arg in ("0", "-5"):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                main(["query", ".", "x", "--budget", budget_arg])
+        except SystemExit as exc:
+            budget_rc = exc.code
+        else:
+            budget_rc = None
+        assert budget_rc == 2 and "positive" in err.getvalue(), \
+            f"--budget {budget_arg} must be a usage error"
+    assert positive_int("2500") == 2500, "a positive budget parses"
+    checks += 2
+
+    # --queries files: clean errors and scalar needles kept whole.
+    with tempfile.TemporaryDirectory() as qf_tmp:
+        qf_root = Path(qf_tmp)
+        bad = qf_root / "bad.json"
+        bad.write_text("not json", encoding="utf-8")
+        for target_file in (qf_root / "missing.json", bad):
+            try:
+                queries_from_file(target_file)
+            except SystemExit as exc:
+                assert "cannot" in str(exc), f"query file error must be clear: {exc}"
+            else:
+                raise AssertionError(f"{target_file} must raise a clean error")
+        one = qf_root / "one.json"
+        one.write_text(
+            json.dumps([{"question": "q", "needles": "refresh_token"}]), encoding="utf-8"
+        )
+        assert queries_from_file(one)[0]["needles"] == ["refresh_token"], \
+            "a string needle must stay one needle, not split into characters"
+        (qf_root / "a.py").write_text("def known():\n    return 1\n", encoding="utf-8")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                main(["query", str(qf_root), "known", "--rank-only", "--phases", "bogus"])
+        except SystemExit as exc:
+            phase_rc = exc.code
+        else:
+            phase_rc = None
+        assert phase_rc not in (0, None), "--rank-only must reject an unknown phase"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc_json = main(["query", str(qf_root), "zzzznotfound", "--json"])
+        payload = json.loads(out.getvalue())
+        assert rc_json == 0 and payload["chunks"] == 0 and payload["tokens"] == 0 \
+            and payload["context"] == "", \
+            "an empty query --json result must still be a JSON document"
+    checks += 3
+
+    # python -O strips assertions; the selftest must refuse rather than pass.
+    result = subprocess.run(
+        [sys.executable, "-O", str(Path(__file__).resolve()), "selftest"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1 and "do not run with -O" in result.stderr, \
+        "selftest must refuse to run under python -O instead of silently passing"
+    checks += 1
+
     print(f"PASS: {checks} checks")
     return 0
+
+
+def positive_int(value: str) -> int:
+    """argparse type for a budget: integer, and greater than zero."""
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2442,7 +3277,7 @@ def main(argv: list[str] | None = None) -> int:
     # Both query forms share the budget flag; default None so .ctxrc can win.
     for parser_ in (p_query, p_ask):
         parser_.add_argument(
-            "--budget", type=int, default=None, help="default: .ctxrc, else 1000"
+            "--budget", type=positive_int, default=None, help="default: .ctxrc, else 1000"
         )
         parser_.add_argument(
             "--rank-only", dest="rank_only", action="store_true",
@@ -2460,7 +3295,7 @@ def main(argv: list[str] | None = None) -> int:
         "--queries", default="25",
         help="a count to generate, or a JSON file of questions with known answers",
     )
-    p_bench.add_argument("--budget", type=int, default=1000)
+    p_bench.add_argument("--budget", type=positive_int, default=1000)
     p_bench.add_argument("--seed", type=int, default=0)
     p_bench.add_argument(
         "--sweep", default=None,
@@ -2514,7 +3349,7 @@ def main(argv: list[str] | None = None) -> int:
         "--queries", default="25",
         help="a count to generate, or a JSON file of questions with known answers",
     )
-    p_next.add_argument("--budget", type=int, default=1000)
+    p_next.add_argument("--budget", type=positive_int, default=1000)
     p_next.add_argument("--seed", type=int, default=0)
     p_next.add_argument(
         "--rare", type=int, default=1,
