@@ -44,6 +44,14 @@ SKIP_DIRS = {
     ".tox", ".idea", ".vscode", ".gradle", "bin", "obj", "coverage", ".cache",
 }
 
+# Dependency lockfiles: generated, huge, and never the answer to a question about
+# the code. `*.lock` covers yarn.lock, Cargo.lock, poetry.lock, uv.lock and the
+# like; the JSON ones need their names because `.json` is otherwise source.
+LOCK_FILES = {
+    "package-lock.json", "npm-shrinkwrap.json", "composer.lock", "gradle.lockfile",
+    "go.sum", "flake.lock",
+}
+
 TEXT_EXT = {
     ".py", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".go", ".rs", ".java", ".kt",
     ".rb", ".cs", ".php", ".swift", ".c", ".h", ".cc", ".cpp", ".hpp", ".m",
@@ -66,7 +74,7 @@ DECLARATIVE_EXT = {".html", ".htm", ".css", ".xml", ".gradle", ".kts"}
 MAX_FILE_BYTES = 400_000
 MAX_OUTLINE_LINES = 60
 MAX_BODY_LINES = 80
-__version__ = "3.3.1"
+__version__ = "3.4.0"
 
 STOPWORDS = {
     "the", "and", "how", "does", "what", "where", "which", "that", "this",
@@ -231,6 +239,8 @@ def load(root: Path) -> list[Source]:
         ):
             continue
         if is_ignored(rel, ignores):
+            continue
+        if path.name in LOCK_FILES or path.suffix.lower() == ".lock":
             continue
         if path.suffix.lower() not in TEXT_EXT:
             continue
@@ -969,7 +979,8 @@ def build_context(
 
 
 def build_context_lean(
-    corpus: Corpus, words: list[str], budget: int, phrase: str = ""
+    corpus: Corpus, words: list[str], budget: int, phrase: str = "",
+    phases: set[str] | None = None,
 ):
     """Token-first baseline: map within 40% of the budget, then short windows.
 
@@ -977,7 +988,13 @@ def build_context_lean(
     `build_context` is. The previous version charged floored per-block token
     counts against `budget - 24` and reported 6 of 100 hard queries over budget;
     a baseline that overshoots is not a baseline.
+
+    3.4.0 — `phases` works here too, instead of being accepted and ignored. The
+    lean policy only has two phases of its own: `map` (outlines) and `excerpt`
+    (the short windows). Naming any other phase with `--lean` removes nothing
+    it uses, and removing both returns the empty context the other phases do.
     """
+    active = set(PHASES) if phases is None else set(phases) & set(PHASES)
     ranked = rank(corpus.files, words, phrase)
     map_limit = max(1, int(budget * 0.4)) * 4
     budget_chars = budget * 4
@@ -996,28 +1013,32 @@ def build_context_lean(
         chars += extra
         return True
 
-    for _score, source in ranked:
-        block = "\n".join(outline(source))
-        if not block:
-            continue
-        extra = len(f"### {source.path}\n") + len(block)
-        if mapped + extra > map_limit:
-            continue
-        if take(source.path, block, budget_chars):
-            mapped += extra
+    if "map" in active:
+        for _score, source in ranked:
+            block = "\n".join(outline(source))
+            if not block:
+                continue
+            extra = len(f"### {source.path}\n") + len(block)
+            if mapped + extra > map_limit:
+                continue
+            if take(source.path, block, budget_chars):
+                mapped += extra
 
-    for _score, source in ranked:
-        hits = hit_lines(source, words)[:1]
-        if not hits:
-            continue
-        start = max(0, hits[0] - 4)
-        end = min(len(source.lines), hits[0] + 5)
-        take(
-            f"{source.path} (excerpt)",
-            numbered_lines(source.lines, start, end, words),
-            budget_chars,
-        )
+    if "excerpt" in active:
+        for _score, source in ranked:
+            hits = hit_lines(source, words)[:1]
+            if not hits:
+                continue
+            start = max(0, hits[0] - 4)
+            end = min(len(source.lines), hits[0] + 5)
+            take(
+                f"{source.path} (excerpt)",
+                numbered_lines(source.lines, start, end, words),
+                budget_chars,
+            )
 
+    if not chunks:
+        return "", 0, 0
     body = "\n\n".join(f"### {label}\n{text}" for label, text in chunks)
     header = f"# context ({len(chunks)} chunks)\n"
     return header + body, tokens(header + body), len(chunks)
@@ -1230,7 +1251,9 @@ def cmd_query(args) -> int:
         expand = False
     phases = phases_of(getattr(args, "phases", None))
     if args.lean:
-        body, used, chunks = build_context_lean(corpus, words, budget, args.question)
+        body, used, chunks = build_context_lean(
+            corpus, words, budget, args.question, phases=phases
+        )
     else:
         body, used, chunks = build_context(
             corpus, words, budget, expand=expand, phrase=args.question,
@@ -2179,6 +2202,40 @@ def cmd_selftest(_args) -> int:
             "three missing facts of one question count three, not one question"
         checks += 2
 
+        # 3.4.0 — `--phases` was accepted and silently ignored under `--lean`.
+        # The lean policy has two phases of its own, so each one can be removed.
+        lean_map, _u, _n = build_context_lean(
+            corpus, ["refresh", "token"], 4000, phases={"map"}
+        )
+        assert lean_map.startswith("# context ("), "lean --phases map must still build"
+        assert "(excerpt)" not in lean_map, "lean --phases map must not emit excerpts"
+        lean_ex, _u, _n = build_context_lean(
+            corpus, ["refresh", "token"], 4000, phases={"excerpt"}
+        )
+        assert "(excerpt)" in lean_ex, "lean --phases excerpt must emit the window"
+        assert lean_ex != lean_map, "the two lean phases must give different contexts"
+        lean_none, lean_none_used, lean_none_n = build_context_lean(
+            corpus, ["refresh", "token"], 4000, phases={"call"}
+        )
+        assert (lean_none, lean_none_used, lean_none_n) == ("", 0, 0), \
+            "lean has no call phase, so asking only for it must return nothing"
+        checks += 4
+
+        # 3.4.0 — lockfiles are generated and never the answer. They were loaded
+        # as source because `.json` (and `.lock` by name) matched TEXT_EXT.
+        with tempfile.TemporaryDirectory() as lock_tmp:
+            lock_root = Path(lock_tmp)
+            (lock_root / "app.py").write_text("def handler():\n    return 1\n")
+            (lock_root / "package-lock.json").write_text('{"lockfileVersion": 3}')
+            (lock_root / "Cargo.lock").write_text('[[package]]\nname = "x"\n')
+            (lock_root / "uv.lock").write_text('version = 1\n')
+            (lock_root / "go.sum").write_text("example.com/mod v1.0.0 h1:abc=\n")
+            (lock_root / "data.json").write_text('{"keep": true}')
+            lock_paths = sorted(source.path for source in load(lock_root))
+            assert lock_paths == ["app.py", "data.json"], \
+                f"lockfiles must be skipped, real json kept: {lock_paths}"
+        checks += 1
+
     print(f"PASS: {checks} checks")
     return 0
 
@@ -2199,7 +2256,7 @@ def main(argv: list[str] | None = None) -> int:
     p_query = sub.add_parser("query", help="build intelligence-first context")
     p_query.add_argument("path")
     p_query.add_argument("question")
-    p_query.add_argument("--lean", action="store_true", help="token-first baseline")
+    p_query.add_argument("--lean", action="store_true", help="token-first baseline (phases map and excerpt)")
     p_query.add_argument("--no-expand", dest="expand", action="store_false")
     p_query.add_argument("--explain", action="store_true", help="print the ranking")
     p_query.add_argument("--json", action="store_true")
@@ -2208,7 +2265,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="query, with the path defaulting to .")
     p_ask.add_argument("question")
     p_ask.add_argument("path", nargs="?", default=".")
-    p_ask.add_argument("--lean", action="store_true", help="token-first baseline")
+    p_ask.add_argument("--lean", action="store_true", help="token-first baseline (phases map and excerpt)")
     p_ask.add_argument("--no-expand", dest="expand", action="store_false")
     p_ask.add_argument("--explain", action="store_true", help="print the ranking")
     p_ask.add_argument("--json", action="store_true")

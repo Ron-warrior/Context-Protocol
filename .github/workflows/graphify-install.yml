@@ -2,6 +2,10 @@ name: install graphify
 
 on:
   push:
+    paths:
+      - "ctx.py"
+      - "eval/compare_graphify.py"
+      - ".github/workflows/graphify-install.yml"
   workflow_dispatch:
 
 jobs:

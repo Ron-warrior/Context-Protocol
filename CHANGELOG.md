@@ -49,6 +49,13 @@ tool. What that means concretely:
   diagnose, next and the scorer's baseline one derivation of the search words
   (`query_search()`); `diagnose` and `next` had kept private copies that searched
   only a multi-fact question's first fact.
+- **3.4.0 — the flags do what they say.** `--lean` accepted `--phases` and
+  ignored it, so a run that asked for one phase measured two. The lean policy
+  now honours it: it has `map` (outlines) and `excerpt` (short windows), and
+  asking for phases it does not have returns an empty context, like everywhere
+  else. Dependency lockfiles (`package-lock.json`, `Cargo.lock`, `yarn.lock`,
+  `uv.lock`, `go.sum`, `*.lock`) are no longer loaded as source; `.json` files
+  that are not lockfiles still load.
 
 ## 2.x — measurement
 
