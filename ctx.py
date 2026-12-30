@@ -26,6 +26,7 @@ Commands
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import random
@@ -34,6 +35,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 SKIP_DIRS = {
@@ -415,11 +417,81 @@ def best_hit_lines(source: Source, words: list[str], limit: int = 2) -> list[int
     return [index for _score, _neg, index in scored[:limit]]
 
 
-def block_bounds(lines: list[str], hit: int) -> tuple[int, int]:
+@lru_cache(maxsize=32)
+def python_blocks(text: str) -> tuple[tuple[int, int], ...]:
+    """Line spans (0-based, end exclusive) of every Python def and class.
+
+    Cached because the same file is queried for several hits per question, and
+    parsing it once is the difference between AST bounds costing milliseconds
+    and costing tens of milliseconds per query.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return ()
+    spans: list[tuple[int, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        end = getattr(node, "end_lineno", None)
+        if end is not None:
+            spans.append((node.lineno - 1, end))
+    return tuple(spans)
+
+
+def python_block_bounds(text: str, hit: int) -> tuple[int, int] | None:
+    """The innermost Python def/class whose line span contains `hit` (0-based).
+
+    AST line bounds are exact: a short function ends at its last statement
+    instead of the old fixed hit+8 window dragging in the next declaration.
+    Returns None when the file does not parse or `hit` is not in a def/class.
+    """
+    best: tuple[int, int] | None = None
+    for start, end in python_blocks(text):
+        if start <= hit < end and (best is None or end - start < best[1] - best[0]):
+            best = (start, end)
+    return best
+
+
+def indented_block_end(lines: list[str], start: int, hit: int) -> int | None:
+    """End (exclusive) of the block declared at `start`, found by indentation.
+
+    Scans forward from the hit to the first non-blank line at or below the
+    declaration's indentation. A closing brace or bracket belongs to the block;
+    any other line at that level starts the next declaration. Trailing blank
+    lines are trimmed. Returns None when there is no such boundary (for example
+    the block runs to the end of the file).
+    """
+    if not (0 <= start < len(lines)):
+        return None
+    first = lines[start]
+    base = len(first) - len(first.lstrip())
+    end: int | None = None
+    for index in range(max(hit, start) + 1, len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent > base:
+            continue
+        end = index + 1 if stripped[0] in "})]" else index
+        break
+    if end is None:
+        return None
+    while end - 1 > hit and not lines[end - 1].strip():
+        end -= 1
+    return end
+
+
+def block_bounds(lines: list[str], hit: int, path: str = "") -> tuple[int, int]:
     """The function or block containing `hit`, from its declaration down past it.
 
     Intelligence-first: a fixed +-4 window cuts the answer off whenever the
     question is about what a function *does* rather than which line matches.
+    The end is the block's real end: AST line bounds for Python, indentation
+    for other languages, and the old hit+8 window as the fallback when neither
+    is available. The MAX_BODY_LINES cap still applies to the result.
     Takes the already-split lines so callers that hold a `Source` do not split the
     whole file again for every hit.
     """
@@ -428,9 +500,17 @@ def block_bounds(lines: list[str], hit: int) -> tuple[int, int]:
         if declaration_name(lines[index]):
             start = index
             break
+    end: int | None = None
+    if path and Path(path).suffix.lower() == ".py":
+        bounds = python_block_bounds("\n".join(lines), hit)
+        if bounds is not None:
+            start, end = bounds
     if start is None:
         start = max(0, hit - 6)
-    end = min(len(lines), max(hit + 8, start + 8))
+    if end is None:
+        end = indented_block_end(lines, start, hit)
+    if end is None:
+        end = min(len(lines), max(hit + 8, start + 8))
     if end - start > MAX_BODY_LINES:
         # Never cut the matched line out of its own block. Capping from the
         # declaration alone drops the hit whenever it sits deep in a long
@@ -615,7 +695,7 @@ def candidate_ranges(source: Source, hit: int) -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
     if total <= SMALL_FILE_LINES:
         ranges.append((0, total))
-    start, end = block_bounds(source.lines, hit)
+    start, end = block_bounds(source.lines, hit, source.path)
     if (start, end) not in ranges:
         ranges.append((start, end))
     for span in SHRINK_SPANS:
@@ -1980,6 +2060,16 @@ def cmd_selftest(_args) -> int:
         start, end = enclosing_block(alpha.text, 0)
         assert start == 0, "block must start at the declaration"
         checks += 1
+
+        # Issue #1: a short block ends at its own boundary instead of dragging
+        # the next declaration in with the old hit+8 window.
+        short_py = "def alpha():\n    return 1\n\n\ndef beta():\n    return 2\n"
+        assert block_bounds(short_py.splitlines(), 1, "short.py") == (0, 2), \
+            f"the Python AST block must end before beta: {block_bounds(short_py.splitlines(), 1, 'short.py')}"
+        short_js = "function alpha() {\n  return 1;\n}\n\nfunction beta() {\n  return 2;\n}\n"
+        assert block_bounds(short_js.splitlines(), 1, "short.js") == (0, 3), \
+            f"the indentation block must end before beta: {block_bounds(short_js.splitlines(), 1, 'short.js')}"
+        checks += 2
 
         # A hit deep inside a long function must still be inside the block.
         long_body = Source(
